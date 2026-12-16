@@ -1,16 +1,16 @@
 # lw.OpenOCR
 
-[English](README.md) · **简体中文** · [下载 Windows 体验包](https://github.com/lxw112190/lw.OpenOCR/actions/workflows/native.yml) · [C / C# 接入](docs/ABI.md)
+[English](README.md) · **简体中文** · [下载 Windows 体验包](https://github.com/lxw112190/lw.OpenOCR/releases) · [C / C# 接入](docs/ABI.md)
 
 **在 Windows 上离线识别整页文档或单行文字。** 拖入图片，点击「开始识别」，左侧显示文字区域，右侧可直接复制文本。点击某个文字框即可核对该行的识别结果和分数。
 
 ![WinForms 实测，左侧标出商品图片中的文字区域，右侧显示识别出的 16 行文字](assets/winforms.png)
 
-图中使用 Vulkan 和 CTC。Actions 提供的 Windows x64 体验包使用 CPU，内含三个模型，支持整图、仅检测、单行识别及 CTC / AR 切换。
+图中使用 Vulkan 和 CTC。Windows x64 CPU 体验包内含三个模型，支持整图、仅检测、单行识别及 CTC / AR 切换。
 
 ## 下载即用
 
-1. 登录 GitHub，打开 [Actions](https://github.com/lxw112190/lw.OpenOCR/actions/workflows/native.yml)，选择最近一次成功的 `main` 构建，在 **Artifacts** 下载 **lw.OpenOCR-Windows-x64-CPU-with-models**。
+1. 打开 [GitHub Releases](https://github.com/lxw112190/lw.OpenOCR/releases)，在最新正式版的 **Assets** 中下载含模型的 **Windows x64** 体验包（ZIP）。请勿选择 **Source code** 源码压缩包。
 2. 完整解压 ZIP，保留 `app` 内的模型和依赖文件。Windows x64 需要 .NET Framework 4.8 或更高的 4.x 版本。无需安装 Python、Git LFS、.NET SDK 或另行下载权重。
 3. 双击 `app/lw.OpenOCR.WinForms.exe`。默认使用整图识别和 CTC，打开图片、拖放或按 Ctrl+V 粘贴，再点「开始识别」。手边没有图片时，可以点击「单行样例」试跑，处理文档前请切回「整图识别」。
 

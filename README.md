@@ -1,16 +1,16 @@
 # lw.OpenOCR
 
-**English** · [简体中文](README.zh-CN.md) · [Download Windows Studio](https://github.com/lxw112190/lw.OpenOCR/actions/workflows/native.yml) · [C and C# integration](docs/ABI.md)
+**English** · [简体中文](README.zh-CN.md) · [Download Windows Studio](https://github.com/lxw112190/lw.OpenOCR/releases) · [C and C# integration](docs/ABI.md)
 
 **Read documents and cropped text lines offline on Windows.** Drop an image into Studio and start recognition. Select a text region on the left to check its transcription and scores on the right, then copy the text or export the results.
 
 ![WinForms Studio showing a product label with 16 detected regions and the recognized text](assets/winforms.png)
 
-The screenshot shows a Vulkan build running CTC. The Windows x64 package on GitHub Actions runs on CPU and includes the detector and both recognizers. Studio currently has a Chinese interface.
+The screenshot shows a Vulkan build running CTC. The Windows x64 CPU package runs locally and includes the detector and both recognizers. Studio currently has a Chinese interface.
 
 ## Try it on Windows
 
-1. Sign in to GitHub, open [Actions](https://github.com/lxw112190/lw.OpenOCR/actions/workflows/native.yml), select the latest successful build on `main`, and download **lw.OpenOCR-Windows-x64-CPU-with-models** under **Artifacts**.
+1. Open [GitHub Releases](https://github.com/lxw112190/lw.OpenOCR/releases). Under **Assets** for the latest stable release, download the **Windows x64** Studio ZIP with models. Skip the **Source code** archives.
 2. Extract the entire ZIP. Keep the model folders and DLLs inside `app`. You need Windows x64 and .NET Framework 4.8 or a later 4.x version. The app runs without Python, Git LFS, the .NET SDK or a separate model download.
 3. Run `app/lw.OpenOCR.WinForms.exe`. Studio defaults to full-page recognition with CTC. Open an image (打开图片), drop one into the preview or paste with Ctrl+V, then click **开始识别**. To try the built-in line sample, click **单行样例**. Switch back to **整图识别** for documents.
 
