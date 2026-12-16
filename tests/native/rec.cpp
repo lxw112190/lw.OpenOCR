@@ -1,4 +1,7 @@
 #include "decode.h"
+#include "tile.h"
+#include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <stdexcept>
 #include <fstream>
@@ -16,6 +19,33 @@ static_assert(lw::select_cpu(LWOCR_ISA_AUTO,{true,false}).isa==LWOCR_ISA_SSE2);
 static_assert(!lw::select_cpu(LWOCR_ISA_AUTO,{false,false}).packed());
 static_assert(!lw::select_cpu(LWOCR_ISA_SCALAR,{true,true}).packed());
 static_assert(lw::select_cpu(LWOCR_ISA_AUTO,{true,true}).avx2());
+
+static bool check_attention() {
+#if defined(_M_X64) || defined(__x86_64__)
+    if(!lw::auto_cpu().avx2())return true;
+    for(int n:{8,120,128,640}){
+        constexpr int stride=64;
+        Vec dots(8*n),values(n*32),expected(8*stride,0.f),out=expected;
+        for(int i=0;i<8*n;i++)dots[i]=float(i*37%811-400)/9;
+        for(int i=0;i<n*32;i++)values[i]=float(i*17%127-63)/32;
+        auto ref=dots;
+        for(int r=0;r<8;r++){
+            float* row=ref.data()+r*n;
+            for(int j=0;j<n;j++)row[j]/=std::sqrt(32.f);
+            float peak=*std::max_element(row,row+n);
+            double sum=0;
+            for(int j=0;j<n;j++)sum+=(row[j]=std::exp(row[j]-peak));
+            for(int j=0;j<n;j++){
+                row[j]=float(row[j]/sum);
+                for(int d=0;d<32;d++)expected[r*stride+d]+=row[j]*values[32*j+d];
+            }
+        }
+        avx_attention8(dots.data(),values.data(),out.data(),n,stride);
+        if(dots!=ref || out!=expected)return false;
+    }
+#endif
+    return true;
+}
 
 static bool check_pool() {
     for(int size:{1,2,4,8}){
@@ -46,7 +76,7 @@ static bool check_pool() {
 }
 
 int main(int argc,char** argv) {
-    if(argc==1 && !check_pool())return 23;
+    if(argc==1 && (!check_attention() || !check_pool()))return 23;
     uint8_t pixels[64]={255,0,0,255,0,0,0,0,255,0,0,255,0,0};
     Crop c{pixels,14,8,2,2,Format::RGB};
     auto rgb=preprocess(c);

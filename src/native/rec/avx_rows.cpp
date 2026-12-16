@@ -1,5 +1,6 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
+#include <cmath>
 namespace lw::rec {
 void avx_depthwise(const float* x,const float* taps,float* out,int size,int side,
                    int c,int k,int stride,int begin,int end){
@@ -40,14 +41,56 @@ void avx_local(const float* x,const float* w,const float* b,float* z,int h,int w
         }
     }
 }
-void avx_values(const float* probs,const float* values,float* dst,int n){
-    __m256 sums[4]{};
-    for(int i=0;i<n;i++){
-        auto p=_mm256_broadcast_ss(probs+i);
-        for(int r=0;r<4;r++)
-            sums[r]=_mm256_add_ps(sums[r],_mm256_mul_ps(p,_mm256_loadu_ps(values+i*32+r*8)));
+// Eight queries per block. Keep exp and the FP64 sum in the original order.
+void avx_attention8(float* dots,const float* values,float* dst,int n,int stride){
+    const auto divisor=_mm256_set1_ps(std::sqrt(32.f));
+    for(int r=0;r<8;r++){
+        float* row=dots+r*n;
+        auto high=_mm256_set1_ps(-INFINITY);
+        for(int j=0;j<n;j+=8){
+            auto x=_mm256_div_ps(_mm256_loadu_ps(row+j),divisor);
+            _mm256_storeu_ps(row+j,x);
+            high=_mm256_max_ps(high,x);
+        }
+        float peaks[8];
+        _mm256_storeu_ps(peaks,high);
+        float peak=peaks[0];
+        for(int j=1;j<8;j++)if(peaks[j]>peak)peak=peaks[j];
+        double total=0;
+        for(int j=0;j<n;j++)total+=(row[j]=std::exp(row[j]-peak));
+        const auto scale=_mm256_set1_pd(total);
+        for(int j=0;j<n;j+=4){
+            auto v=_mm256_cvtps_pd(_mm_loadu_ps(row+j));
+            _mm_storeu_ps(row+j,_mm256_cvtpd_ps(_mm256_div_pd(v,scale)));
+        }
     }
-    for(int r=0;r<4;r++)_mm256_storeu_ps(dst+r*8,sums[r]);
+    // Reuse the same value vector for four queries, preserving key order.
+    for(int r=0;r<8;r+=4)for(int d=0;d<32;d+=16){
+        __m256 a[4]{},b[4]{};
+        for(int i=0;i<n;i++){
+            auto lo=_mm256_loadu_ps(values+i*32+d);
+            auto hi=_mm256_loadu_ps(values+i*32+d+8);
+            for(int q=0;q<4;q++){
+                auto p=_mm256_broadcast_ss(dots+(r+q)*n+i);
+                a[q]=_mm256_add_ps(a[q],_mm256_mul_ps(p,lo));
+                b[q]=_mm256_add_ps(b[q],_mm256_mul_ps(p,hi));
+            }
+        }
+        for(int q=0;q<4;q++){
+            _mm256_storeu_ps(dst+(r+q)*stride+d,a[q]);
+            _mm256_storeu_ps(dst+(r+q)*stride+d+8,b[q]);
+        }
+    }
+}
+
+void avx_bn(float* x,const float* mean,const float* scale,const float* bias,
+            int pixels,int channels,bool relu){
+    for(int i=0;i<pixels;i++,x+=channels)for(int j=0;j<channels;j+=8){
+        auto z=_mm256_sub_ps(_mm256_loadu_ps(x+j),_mm256_loadu_ps(mean+j));
+        z=_mm256_add_ps(_mm256_mul_ps(z,_mm256_loadu_ps(scale+j)),_mm256_loadu_ps(bias+j));
+        if(relu)z=_mm256_max_ps(_mm256_setzero_ps(),z);
+        _mm256_storeu_ps(x+j,z);
+    }
 }
 // Six adjacent 3x3 windows, 256 channels. Read the padded rows directly.
 void avx_head6(const float* const* rows,const float* weights,float* dst){

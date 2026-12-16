@@ -8,6 +8,17 @@
 #include <mutex>
 #include <cstdio>
 
+#if defined(LWOCR_TRACE) && defined(_MSC_VER)
+// Only in the diagnostic DLL linked with the static CRT.
+void* operator new(std::size_t bytes){
+    auto p=std::malloc(bytes?bytes:1);
+    if(!p)throw std::bad_alloc();
+    lw::profile::allocated(bytes);
+    return p;
+}
+void operator delete(void* p) noexcept {std::free(p);}
+void operator delete(void* p,std::size_t) noexcept {std::free(p);}
+#endif
 static bool is_ar(int mode){return mode==LWOCR_REC_AR || mode==LWOCR_FULL_AR;}
 static bool is_page(int mode){return mode==LWOCR_DET_ONLY || mode==LWOCR_FULL_AR || mode==LWOCR_FULL_CTC;}
 static const char* rec_dir(int mode){return is_ar(mode)?"rec_ar":"rec_ctc";}
@@ -147,6 +158,10 @@ int32_t LWOCR_CALL lwocr_recognize_batch(lwocr_context* ctx,const lwocr_image* i
     return guard([&]() -> int32_t {
         std::unique_lock<std::mutex> lock(ctx->gate,std::try_to_lock);
         if(!lock) return fail(LWOCR_BUSY,"busy");
+#ifdef LWOCR_TRACE
+        lw::profile::Request request;
+#endif
+        LW_SCOPE("total");
         auto start=std::chrono::steady_clock::now();
         std::vector<lw::rec::Crop> inputs;
         for(uint32_t i=0;i<count;++i) {
@@ -172,11 +187,13 @@ int32_t LWOCR_CALL lwocr_recognize_batch(lwocr_context* ctx,const lwocr_image* i
             if(ctx->rec){
                 size_t first=0;
                 while(first<r->regions.size()){
+                    LW_SCOPE("page.batch");
                     auto t=Clock::now();
                     std::vector<lw::det::Patch> patches;
                     std::vector<lw::rec::Crop> views;
                     size_t bytes=0;
                     while(first+views.size()<r->regions.size() && views.size()<size_t(ctx->batch) && bytes<32*1024*1024){
+                        LW_SCOPE("crop");
                         patches.push_back(lw::det::crop(inputs.front(),r->regions[first+views.size()].quad));
                         views.push_back(patches.back().view());
                         bytes+=views.back().bytes;

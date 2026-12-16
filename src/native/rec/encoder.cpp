@@ -32,13 +32,14 @@ Encoder::Encoder(const Weights& weights,CpuPolicy policy,CpuPool* scheduler):cpu
 }
 
 // Each token is contiguous. Accumulate each output in input-channel order.
-Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bias) const {
+Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bias,Vec y) const {
+    LW_SCOPE("linear",name.c_str(),int(x.size()/in),in,out);
     const auto& weights=param(name+".weight");
     const auto* b=bias ? param(name+".bias").data() : nullptr;
-    if(cpu.packed())return project(x,name,in,out,b);
+    if(cpu.packed())return project(x,name,in,out,b,std::move(y));
     if(x.size()%in || weights.size()!=size_t(in)*out) throw std::logic_error("linear dimensions");
     int rows=int(x.size()/in);
-    Vec y(size_t(rows)*out);
+    y.resize(size_t(rows)*out);
     for(int o=0;o<out;++o) {
         const float* a=weights.data()+o*in;
         for(int i=0;i<rows;++i) {
@@ -55,6 +56,29 @@ Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bia
 // vector metadata every time an out-of-line SIMD kernel writes its output.
 static void project_block(CpuPolicy cpu,const float* x,const float* weights,float* y,
                           size_t rows,int in,int out,int n,const float* b) {
+#if defined(_M_X64) || defined(__x86_64__)
+    // CTC projection: finish all tokens while a 128 KiB weight panel
+    // is hot. Only the final panel contains padded vocabulary entries.
+    if(cpu.avx2() && n>=4096 && in==256){
+        LW_SCOPE("ctc.panels");
+        constexpr int panel=128;
+        alignas(32) float tile[8*panel];
+        for(int j=0;j<n;j+=panel){
+            const int width=std::min(panel,n-j), valid=std::min(width,out-j);
+            for(size_t i=0;i<rows;){
+                const int block=rows-i>=8?8:4;
+                avx_rows(x+i*in,weights+j*in,tile,in,width,block);
+                for(int r=0;r<block;r++){
+                    auto dst=y+(i+r)*out+j;
+                    auto src=tile+r*width;
+                    for(int d=0;d<valid;d++)dst[d]=src[d]+(b?b[j+d]:0.f);
+                }
+                i+=block;
+            }
+        }
+        return;
+    }
+#endif
     thread_local Vec tail;
     if(n!=out)tail.resize(8*n);
     for(size_t i=0;i<rows;){
@@ -76,12 +100,12 @@ static void project_block(CpuPolicy cpu,const float* x,const float* weights,floa
     }
 }
 
-Vec Encoder::project(const Vec& x,const std::string& name,int in,int out,const float* b) const {
+Vec Encoder::project(const Vec& x,const std::string& name,int in,int out,const float* b,Vec y) const {
     const auto& weights=param(name+".weight");
     int n=(out+7)&~7;
     if(x.size()%(4*in) || weights.size()!=size_t(in)*n)throw std::logic_error("tile dimensions "+name);
     size_t rows=x.size()/in;
-    Vec y(rows*out);
+    y.resize(rows*out);
     auto project_rows=[&](size_t begin,size_t end){
         project_block(cpu,x.data()+begin*in,weights.data(),y.data()+begin*out,end-begin,in,out,n,b);
     };
@@ -96,6 +120,7 @@ Vec Encoder::project(const Vec& x,const std::string& name,int in,int out,const f
 }
 
 void Encoder::norm(Vec& x,const std::string& name,int c,bool center) const {
+    LW_SCOPE("norm",name.c_str());
     const auto& scale=param(name+".weight");
     const float* bias=center?param(name+".bias").data():nullptr;
     for(size_t i=0;i<x.size();i+=c) {
@@ -112,29 +137,39 @@ static void residual(Vec& x,const Vec& y) {
     for(size_t i=0;i<x.size();++i) x[i]+=y[i];
 }
 
-void Encoder::local(Vec& x,const std::string& name,int h,int w,int c) const {
-    const auto& a=param(name+".dwconv.weight");
-    const auto& b=param(name+".dwconv.bias");
-    Vec z(x.size());
+void Encoder::local(Vec& x,const std::string& name,int h,int w,int c,WorkerScratch& tmp) const {
+    auto& z=tmp.z;
+    z.resize(x.size());
+    {
+        LW_SCOPE("depthwise",name.c_str());
+        const auto& a=param(name+".dwconv.weight");
+        const auto& b=param(name+".dwconv.bias");
 #if defined(_M_X64) || defined(__x86_64__)
-    if(cpu.avx2() && c%32==0)
-        avx_local(x.data(),a.data(),b.data(),z.data(),h,w,c);
-    else
+        if(cpu.avx2() && c%32==0)
+            avx_local(x.data(),a.data(),b.data(),z.data(),h,w,c);
+        else
 #endif
-    for(int y=0;y<h;++y) for(int j=0;j<w;++j) for(int k=0;k<c;++k) {
-        float sum=0;
-        for(int dy=std::max(-3,-y);dy<=std::min(3,h-y-1);++dy)
-            for(int dx=std::max(-3,-j);dx<=std::min(3,w-j-1);++dx)
-                sum+=x[((y+dy)*w+j+dx)*c+k]*a[k*49+(dy+3)*7+dx+3];
-        z[(y*w+j)*c+k]=sum+b[k];
+        for(int y=0;y<h;++y) for(int j=0;j<w;++j) for(int k=0;k<c;++k) {
+            float sum=0;
+            for(int dy=std::max(-3,-y);dy<=std::min(3,h-y-1);++dy)
+                for(int dx=std::max(-3,-j);dx<=std::min(3,w-j-1);++dx)
+                    sum+=x[((y+dy)*w+j+dx)*c+k]*a[k*49+(dy+3)*7+dx+3];
+            z[(y*w+j)*c+k]=sum+b[k];
+        }
     }
     norm(z,name+".norm",c,true);
-    z=linear(z,name+".pw1",c,c*4);
-    for(float& v:z) v=0.5f*v*(1.f+std::erf(v*0.7071067811865475f));
-    residual(x,linear(z,name+".pw2",c*4,c));
+    auto& expanded=tmp.gate;
+    expanded=linear(z,name+".pw1",c,c*4,true,std::move(expanded));
+    {
+        LW_SCOPE("gelu");
+        for(float& v:expanded) v=0.5f*v*(1.f+std::erf(v*0.7071067811865475f));
+    }
+    z=linear(expanded,name+".pw2",c*4,c,true,std::move(z));
+    residual(x,z);
 }
 
 Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int stride) const {
+    LW_SCOPE("down",name.c_str());
     const auto& a=param(name+".conv.weight");
     const auto& b=param(name+".conv.bias");
     int oc=c+128;
@@ -167,114 +202,122 @@ Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int str
 }
 
 // One probability row at a time, no N by N workspace.
-void Encoder::global(Vec& x,const std::string& name,int h,int w,int c) const {
+void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScratch& tmp) const {
     int n=h*w;
-    Vec z=x;
+    auto& z=tmp.z;
+    z=x;
     norm(z,name+".norm1",c);
-    auto qkv=linear(z,name+".qkv",c,3*c);
-    // All official shapes fit 160 positions on each axis. The frequencies
-    // repeat across heads and blocks. Keep the scalar path as an oracle.
-    struct Rotation {float cs,sn;};
-    static const auto rotations=[]{
-        std::array<Rotation,160*8> table;
-        for(int pos=0;pos<160;++pos)for(int d=0;d<8;++d){
-            float angle=float(pos)/std::pow(10000.f,float(d)/8);
-            table[pos*8+d]={std::cos(angle),std::sin(angle)};
-        }
-        return table;
-    }();
-    for(int i=0;i<n;++i) for(int pair=0;pair<16;++pair) {
-        int pos=pair<8?i/w:i%w;
-        float cs,sn;
-        if(cpu.packed() && pos<160){
-            auto rot=rotations[pos*8+pair%8];
-            cs=rot.cs;
-            sn=rot.sn;
-        }else{
-            float angle=float(pos)/std::pow(10000.f,float(pair%8)/8);
-            cs=std::cos(angle);
-            sn=std::sin(angle);
-        }
-        for(int j=0;j<2*c;j+=32) {
-            float* p=qkv.data()+i*3*c+j+pair*2;
-            float u=p[0],v=p[1];
-            p[0]=u*cs-v*sn;
-            p[1]=u*sn+v*cs;
+    auto& qkv=tmp.qkv;
+    qkv=linear(z,name+".qkv",c,3*c,true,std::move(qkv));
+    {
+        LW_SCOPE("rope");
+        // All official shapes fit 160 positions on each axis. The frequencies
+        // repeat across heads and blocks. Keep the scalar path as an oracle.
+        struct Rotation {float cs,sn;};
+        static const auto rotations=[]{
+            std::array<Rotation,160*8> table;
+            for(int pos=0;pos<160;++pos)for(int d=0;d<8;++d){
+                float angle=float(pos)/std::pow(10000.f,float(d)/8);
+                table[pos*8+d]={std::cos(angle),std::sin(angle)};
+            }
+            return table;
+        }();
+        for(int i=0;i<n;++i) for(int pair=0;pair<16;++pair) {
+            int pos=pair<8?i/w:i%w;
+            float cs,sn;
+            if(cpu.packed() && pos<160){
+                auto rot=rotations[pos*8+pair%8];
+                cs=rot.cs;
+                sn=rot.sn;
+            }else{
+                float angle=float(pos)/std::pow(10000.f,float(pair%8)/8);
+                cs=std::cos(angle);
+                sn=std::sin(angle);
+            }
+            for(int j=0;j<2*c;j+=32) {
+                float* p=qkv.data()+i*3*c+j+pair*2;
+                float u=p[0],v=p[1];
+                p[0]=u*cs-v*sn;
+                p[1]=u*sn+v*cs;
+            }
         }
     }
+    {
+        LW_SCOPE("attention",name.c_str(),n,32,c);
 #if defined(_M_X64) || defined(__x86_64__)
-    if(cpu.avx2() && n%8==0){
-        auto heads=[&](int lane,int lanes){
-            // Pack a single head, then reuse it across all query blocks.
-            thread_local Vec scratch;
-            scratch.resize(72*n);
-            float* keys=scratch.data();
-            float* values=keys+32*n;
-            float* dots=values+32*n;
-            float queries[8*32];
-            for(int head=32*lane;head<c;head+=32*lanes){
-                for(int j=0;j<n;j++){
-                    auto k=qkv.data()+j*3*c+c+head;
-                    for(int d=0;d<32;d++)keys[j/8*256+d*8+j%8]=k[d];
-                    std::copy_n(k+c,32,values+j*32);
-                }
-                for(int i=0;i<n;i+=8){
-                    for(int r=0;r<8;r++)
-                        std::copy_n(qkv.data()+(i+r)*3*c+head,32,queries+r*32);
-                    avx_rows(queries,keys,dots,32,n,8);
-                    for(int r=0;r<8;r++){
-                        float* row=dots+r*n;
-                        for(int j=0;j<n;j++)row[j]/=std::sqrt(32.f);
-                        float peak=*std::max_element(row,row+n);
-                        double total=0;
-                        for(int j=0;j<n;j++)total+=(row[j]=std::exp(row[j]-peak));
-                        for(int j=0;j<n;j++)row[j]=float(row[j]/total);
-                        avx_values(row,values,z.data()+(i+r)*c+head,n);
+        if(cpu.avx2() && n%8==0){
+            auto heads=[&](int lane,int lanes){
+                // Pack a single head, then reuse it across all query blocks.
+                thread_local Vec scratch;
+                scratch.resize(72*n);
+                float* keys=scratch.data();
+                float* values=keys+32*n;
+                float* dots=values+32*n;
+                float queries[8*32];
+                for(int head=32*lane;head<c;head+=32*lanes){
+                    for(int j=0;j<n;j++){
+                        auto k=qkv.data()+j*3*c+c+head;
+                        for(int d=0;d<32;d++)keys[j/8*256+d*8+j%8]=k[d];
+                        std::copy_n(k+c,32,values+j*32);
+                    }
+                    for(int i=0;i<n;i+=8){
+                        for(int r=0;r<8;r++)
+                            std::copy_n(qkv.data()+(i+r)*3*c+head,32,queries+r*32);
+                        avx_rows(queries,keys,dots,32,n,8);
+                        avx_attention8(dots,values,z.data()+i*c+head,n,c);
                     }
                 }
-            }
-        };
-        if(pool && pool->available() && n>=128)pool->run(c/32,heads);
-        else heads(0,1);
-    }else
+            };
+            if(pool && pool->available() && n>=128)pool->run(c/32,heads);
+            else heads(0,1);
+        }else
 #endif
-    {
-    Vec scores(n);
-    for(int i=0;i<n;++i) for(int head=0;head<c;head+=32) {
-        auto q=qkv.data()+i*3*c+head;
-        for(int j=0;j<n;++j) {
-            auto k=qkv.data()+j*3*c+c+head;
-            float dot=0;
-            for(int d=0;d<32;++d) dot+=q[d]*k[d];
-            scores[j]=dot/std::sqrt(32.f);
+        {
+        Vec scores(n);
+        for(int i=0;i<n;++i) for(int head=0;head<c;head+=32) {
+            auto q=qkv.data()+i*3*c+head;
+            for(int j=0;j<n;++j) {
+                auto k=qkv.data()+j*3*c+c+head;
+                float dot=0;
+                for(int d=0;d<32;++d) dot+=q[d]*k[d];
+                scores[j]=dot/std::sqrt(32.f);
+            }
+            float peak=*std::max_element(scores.begin(),scores.end());
+            double total=0;
+            for(float& v:scores) total+=(v=std::exp(v-peak));
+            float* dst=z.data()+i*c+head;
+            std::fill_n(dst,32,0.f);
+            for(int j=0;j<n;++j) {
+                auto v=qkv.data()+j*3*c+2*c+head;
+                float prob=float(scores[j]/total);
+                for(int d=0;d<32;++d) dst[d]+=prob*v[d];
+            }
         }
-        float peak=*std::max_element(scores.begin(),scores.end());
-        double total=0;
-        for(float& v:scores) total+=(v=std::exp(v-peak));
-        float* dst=z.data()+i*c+head;
-        std::fill_n(dst,32,0.f);
-        for(int j=0;j<n;++j) {
-            auto v=qkv.data()+j*3*c+2*c+head;
-            float prob=float(scores[j]/total);
-            for(int d=0;d<32;++d) dst[d]+=prob*v[d];
         }
     }
-    }
-    residual(x,linear(z,name+".proj",c,c));
+    tmp.output=linear(z,name+".proj",c,c,true,std::move(tmp.output));
+    residual(x,tmp.output);
     z=x;
     norm(z,name+".norm2",c);
     int hidden=c==256?640:1024;
-    auto gate=linear(z,name+".mlp.w1",c,hidden,false);
-    auto value=linear(z,name+".mlp.w3",c,hidden,false);
-    for(size_t i=0;i<gate.size();++i)
-        gate[i]=gate[i]/(1.f+std::exp(-gate[i]))*value[i];
-    residual(x,linear(gate,name+".mlp.w2",hidden,c,false));
+    auto& gate=tmp.gate;
+    gate=linear(z,name+".mlp.w1",c,hidden,false,std::move(gate));
+    auto& value=tmp.value;
+    value=linear(z,name+".mlp.w3",c,hidden,false,std::move(value));
+    {
+        LW_SCOPE("swiglu");
+        for(size_t i=0;i<gate.size();++i)
+            gate[i]=gate[i]/(1.f+std::exp(-gate[i]))*value[i];
+    }
+    z=linear(gate,name+".mlp.w2",hidden,c,false,std::move(z));
+    residual(x,z);
 }
 
 Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono::steady_clock::time_point* head_start,bool visual) const {
     if(h<2||h>16||h%2||w<1||w>160||input.size()!=size_t(h*w*128))
         throw std::invalid_argument("invalid stem shape");
     int c=128;
+    WorkerScratch tmp;
     Vec x(input.size());
     for(int i=0;i<h*w;++i) for(int j=0;j<c;++j) x[i*c+j]=input[j*h*w+i];
     auto dump=[&](const std::string& key) {
@@ -285,10 +328,11 @@ Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono
     };
     for(int s=0;s<3;++s) {
         auto stage="encoder.stages."+std::to_string(s);
+        LW_SCOPE("stage",stage.c_str());
         for(int b=0;b<6;++b) {
             auto block=stage+".blocks."+std::to_string(b);
-            if(s==0 || (s==1 && b<2)) local(x,block,h,w,c);
-            else global(x,block,h,w,c);
+            if(s==0 || (s==1 && b<2)) local(x,block,h,w,c,tmp);
+            else global(x,block,h,w,c,tmp);
             if(s==0 && b==0) dump("local");
             if(s==1 && b==2) dump("attention");
         }
@@ -301,6 +345,7 @@ Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono
     }
     if(head_start) *head_start=std::chrono::steady_clock::now();
     if(visual)return x;
+    LW_SCOPE("ctc");
     Vec pooled(w*c);
     for(int i=0;i<w*c;++i) {
         for(int j=0;j<h;++j) pooled[i]+=x[j*w*c+i];

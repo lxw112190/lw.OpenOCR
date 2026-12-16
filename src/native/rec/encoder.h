@@ -11,12 +11,13 @@ class Encoder {
     const CpuPolicy cpu;
     CpuPool* pool;
     std::unordered_map<std::string,Vec> params;
-    Vec project(const Vec&,const std::string&,int,int,const float*) const;
+    Vec project(const Vec&,const std::string&,int,int,const float*,Vec) const;
     const Vec& param(const std::string& key) const { return params.at("model."+key); }
-    Vec linear(const Vec&,const std::string&,int,int,bool=true) const;
+    Vec linear(const Vec&,const std::string&,int,int,bool=true,Vec={}) const;
     void norm(Vec&, const std::string&,int,bool=false) const;
-    void local(Vec&, const std::string&,int,int,int) const;
-    void global(Vec&, const std::string&,int,int,int) const;
+    struct WorkerScratch {Vec z,qkv,gate,value,output;};
+    void local(Vec&, const std::string&,int,int,int,WorkerScratch&) const;
+    void global(Vec&, const std::string&,int,int,int,WorkerScratch&) const;
     Vec down(const Vec&,const std::string&,int,int,int,int) const;
 public:
     struct Generation { std::vector<size_t> ids; Vec probabilities; };

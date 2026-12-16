@@ -22,3 +22,23 @@ main 基于 v1.0.0 / 9b178f30b001d4041b11519cb75eea76debd16c9。开发版 SHA-25
 1. NOT_RUN：独立 1000 行人工标注、100 页、30 行 AR、非 AVX2 机器、Linux sanitizer、Vulkan 硬件与远端 CI。样例回归不能代替精度验收。
 2. 分开统计 DET 主干、DCN、检测头、跨行 REC 的墙钟与分配量。整页速度暂按持平，优先减少跨行负载不均和重复工作区分配。
 3. 继续跟踪预打包的私有内存和加载代价。记录实际 CPU 温度与时钟后扩大配对轮数，CPU 验收前不启动 Vulkan 性能阶段。
+
+## 2026-12-16 整页 CPU 第二轮
+
+基线 cf37a65，候选 DLL SHA-256 为 ff7c9da29dba33a772db43a21aa1cf0ed60d4e4efc055524d569ab18d8b106e9。检测的 NHWC 内部窗口按行复制，边界、拼接和 DCN 保留原路径。AVX2 向量化 BN 和注意力归一化，四个查询复用同一组值。保留 FP64 求和及原始归约顺序。
+
+同机 500×500 商品页，16 行，FP32 AUTO，8 线程，完整 CTC。每进程冷启动后预热 1 次、测量 2 次，三轮 AB、BA、AB。各轮基线和新版分别为 3120.75 / 2912.55、3244.05 / 3103.59、3215.78 / 3041.43 ms。配对加速比中位数 1.057×。进程峰值工作集中位数从 397.1 增至 399.3 MiB。短样本结果仅适用于本次环境。
+
+```powershell
+python tools/perf/run_ab.py --base build/perf-cpu/cf37a65.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --threads 8 --warmup 1 --iterations 2 --rounds 3 --output build/whole-1 build/page/page.ppm
+```
+
+cmake --build build/perf-cpu --config Release --parallel 及 ctest --test-dir build/perf-cpu -C Release --output-on-failure 通过 12/12，新增注意力标量对拍。build/perf-cpu/verified-20.json 与 whole-20.json 共 20 页 283 个区域逐项一致，回归时有并发负载，不比较耗时。InteropSmoke --ar、tools/package.ps1 -IncludeModels、verify-offline.ps1 -Full -Ar -DesktopSample 与 ZIP 校验通过。未运行远端 CI 和 Vulkan。下一步分段测量 DET 主干、DCN 和检测头，扩大整页配对样本。
+
+## 2026-12-16 整页 CPU 第三轮
+
+DET 卷积输出按真实生命周期复用，跳过完全覆盖输出的清零，限制阶段间缓存，融合 AVX2 稠密卷积与 BN，残差按行并行。REC 每行复用编码块临时向量，CTC 大词表投影按 128 KiB 权重分块，保留原 FP32 累加顺序。第一版缓存峰值达 485.7 MiB，缩短保留期后对 cf37a65 三轮配对从 397.9 降至 392.9 MiB，速度 1.275×。对 v1.0.0 另三轮 1.206×，私有内存增加 29.3 MiB，加载多 38.5 ms。完整命令及说明见 docs/PERFORMANCE.md。
+
+独立诊断构建的最后一次请求 2034.11 ms，DET 1007.97 ms（骨干 855.17，含适配器 160.06、DCN 卷积 69.39；检测头 66.27），REC 1014.10 ms。8 线程跨行任务合计 7762.13 ms，占用率 95.68%，各线程尾部等待 0～105.8 ms。线性层、Attention、GELU、SwiGLU 各线程累计 3430.59 / 2748.52 / 504.18 / 302.70 ms。相对本轮内存复用前的诊断构建，累计请求分配 2973.98 → 1524.85 MiB，行任务 1452.9 → 294.27 MiB。统计包含嵌套耗时，不能直接相加。
+
+实际运行 cmake --build build/perf-cpu --config Release --parallel、ctest --test-dir build/perf-cpu -C Release --output-on-failure 通过 12/12。python build/perf-compare.py whole-5 whole-5v1 和 python build/perf-compare.py build/perf-cpu/final-20.json 通过，20 页 283 条结果与 v1.0.0 一致。未重新打包、未跑 GPU 或远端 CI。16 行分 9 种尺寸，可同尺寸配对 4 组。下一步验证独立注意力边界下的跨行 GEMM 合批，分别测 QK、Softmax、PV。FMA 有舍入差异风险，未启用。GELU 和 SwiGLU 仍走原精确函数。

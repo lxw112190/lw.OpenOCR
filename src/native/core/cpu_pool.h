@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
@@ -21,8 +22,15 @@ class CpuPool {
     unsigned generation=0;
     int active=0,remaining=0;
     bool stopping=false;
+#ifdef LWOCR_TRACE
+    profile::Run* trace=nullptr;
+#endif
 
     void execute(int lane) noexcept {
+#ifdef LWOCR_TRACE
+        profile::Bind bind(trace,lane);
+        LW_SCOPE("worker");
+#endif
         inside=true;
         try { (*job)(lane,active); }
         catch(...) {
@@ -68,6 +76,10 @@ public:
         if(count<=0)return;
         if(count==1 || !available()){fn(0,1);return;}
         std::unique_lock<std::mutex> lock(mutex);
+        LW_SCOPE("parallel");
+#ifdef LWOCR_TRACE
+        trace=profile::run;
+#endif
         active=std::min(count,size());
         remaining=active-1;
         failure=nullptr;

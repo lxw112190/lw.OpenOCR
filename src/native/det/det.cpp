@@ -60,10 +60,50 @@ Detector::Detector(const Path& dir,std::shared_ptr<CpuPool> scheduler,CpuPolicy 
 namespace {
 using V=std::vector<float>;
 using S=std::string;
+// Convolution outputs are fully overwritten. Keep the owning vector for
+// padded inputs and GPU transfers, and recycle exact-size CPU outputs per stage.
+struct Arena {
+    using Block=std::unique_ptr<float[]>;
+    struct Slot {size_t count;Block data;};
+    std::vector<Slot> slots;
+    Block take(size_t count){
+        for(auto& slot:slots)if(slot.count==count && slot.data)return std::move(slot.data);
+        slots.push_back({count,nullptr});
+        return Block(new float[count]);
+    }
+    void release(size_t count,Block data) noexcept {
+        for(auto& slot:slots)if(!slot.data && slot.count==count){
+            slot.data=std::move(data);
+            return;
+        }
+    }
+};
+struct Storage {
+    V values;
+    Arena* arena;
+    size_t count;
+    Arena::Block block;
+    Storage(size_t size,Arena* pool):values(pool?0:size),arena(pool),count(size),
+        block(pool?pool->take(size):nullptr){}
+    Storage(Storage&&)=default;
+    Storage& operator=(Storage&& other) noexcept {
+        std::swap(arena,other.arena);
+        std::swap(count,other.count);
+        block.swap(other.block);
+        values.swap(other.values);
+        return *this;
+    }
+    ~Storage(){if(block)arena->release(count,std::move(block));}
+    size_t size() const{return block?count:values.size();}
+    float* data(){return block?block.get():values.data();}
+    const float* data()const{return block?block.get():values.data();}
+    float& operator[](size_t i){return data()[i];}
+    const float& operator[](size_t i)const{return data()[i];}
+};
 struct T {
     int n,c;
-    V a;
-    T(int n,int c):n(n),c(c),a(size_t(n)*n*c){}
+    Storage a;
+    T(int n,int c,Arena* pool=nullptr):n(n),c(c),a(size_t(n)*n*c,pool){}
     const float* at(int y,int x)const{return &a[(y*n+x)*c];}
     float get(int y,int x,int k)const{return unsigned(y)<unsigned(n)&&unsigned(x)<unsigned(n)?at(y,x)[k]:0;}
 };
@@ -84,6 +124,7 @@ std::vector<Tap> taps(int src,int dst){
     return out;
 }
 T prepare(const rec::Crop& a,int h,int w){
+    LW_SCOPE("det.resize");
     auto xs=taps(a.w,w),ys=taps(a.h,h);
     T t(1600,3);
     // Consecutive output rows reuse horizontally resampled source lines.
@@ -157,18 +198,24 @@ void sample_group(const T& t,float y,float x,float mask,int start,int count,floa
 struct Net {
     const Detector& det;
     CpuPolicy cpu;
+    mutable Arena arena{};
     template<class F> void ranges(int count,F fn) const {
         det.pool->run(count,[&](int lane,int lanes){
             fn(count*lane/lanes,count*(lane+1)/lanes);
         });
     }
     const V& get(const S& key)const{return det.params.at(key);}
+    struct Normalization {
+        const float *mean,*scale,*bias;
+        bool relu;
+    };
     T conv(const T& x,const S& name,int stride=1,const T* offset=nullptr,
-           const std::vector<const T*>* sources=nullptr)const{
+           const std::vector<const T*>* sources=nullptr,[[maybe_unused]] const Normalization* norm=nullptr)const{
+        LW_SCOPE(offset?"dcn":"conv",name.c_str(),x.n/stride,x.c,stride);
         const auto& filter=det.filters.at(name+".weight");
         int oc=filter.oc,ic=filter.ic,k=filter.k,pad=(k-1)/2;
         const auto& a=filter.values;
-        T out(x.n/stride,oc);
+        T out(x.n/stride,oc,&arena);
         if(ic==1){
             if(oc!=x.c)throw std::runtime_error("depthwise");
 #if defined(_M_X64) || defined(__x86_64__)
@@ -213,6 +260,14 @@ struct Net {
             int rows=r<split?6:tile;
             if(!direct)for(int l=0;l<rows;l++){
                 int y=(r+l)/out.n,j=(r+l)%out.n;
+                // Contiguous NHWC interior windows need one copy per scanline.
+                if(!offset && !sources && k>1 && y*stride>=pad && j*stride>=pad &&
+                   y*stride-pad+k<=x.n && j*stride-pad+k<=x.n){
+                    for(int dy=0;dy<k;dy++)
+                        std::copy_n(x.at(y*stride+dy-pad,j*stride-pad),k*ic,
+                                    patch.data()+l*m+dy*k*ic);
+                    continue;
+                }
                 for(int t=0;t<k*k;t++){
                     int iy=y*stride+t/k-pad,ix=j*stride+t%k-pad;
                     float* p=&patch[l*m+t*ic];
@@ -242,16 +297,26 @@ struct Net {
 #endif
             rec::dot4(cpu,input,pack.data(),output,m,n);
             if(n!=oc)for(int l=0;l<rows;l++)std::copy_n(&dst[l*n],oc,&out.a[(r+l)*oc]);
+#if defined(_M_X64) || defined(__x86_64__)
+            if(norm)rec::avx_bn(output,norm->mean,norm->scale,norm->bias,rows,oc,norm->relu);
+#endif
             r+=rows;
         }
         });
         return out;
     }
     T bn(T x,const S& name,bool relu=true)const{
+        LW_SCOPE("bn",name.c_str());
         const auto& m=get(name+".running_mean");
         const auto& a=get(name+".weight");
         const auto& b=get(name+".bias");
         ranges(x.n,[&](int begin,int end){
+#if defined(_M_X64) || defined(__x86_64__)
+          if(cpu.avx2() && x.c%8==0){
+              rec::avx_bn(x.a.data()+begin*x.n*x.c,m.data(),a.data(),b.data(),(end-begin)*x.n,x.c,relu);
+              return;
+          }
+#endif
           for(int i=begin*x.n*x.c;i<end*x.n*x.c;i+=x.c)for(int c=0;c<x.c;c++){
             float z=(x.a[i+c]-m[c])*a[c]+b[c];
             x.a[i+c]=relu?std::max(z,0.f):z;
@@ -260,9 +325,20 @@ struct Net {
         return x;
     }
     T block(const T& x,const S& name,int stride=1,bool relu=true)const{
+#if defined(_M_X64) || defined(__x86_64__)
+        if(cpu.avx2()){
+            const auto& filter=det.filters.at(name+".conv.weight");
+            if(filter.ic!=1 && filter.oc%8==0){
+                const Normalization norm{get(name+".bn.running_mean").data(),
+                    get(name+".bn.weight").data(),get(name+".bn.bias").data(),relu};
+                return conv(x,name+".conv",stride,nullptr,nullptr,&norm);
+            }
+        }
+#endif
         return bn(conv(x,name+".conv",stride),name+".bn",relu);
     }
     T bias(const T& x,const S& name,bool relu=false)const{
+        LW_SCOPE("bias",name.c_str());
         auto z=conv(x,name);
         const auto& b=get(name+".bias");
         ranges(z.n,[&](int begin,int end){
@@ -274,7 +350,12 @@ struct Net {
         return z;
     }
     void add(T& x,const T& y)const{
-        for(size_t i=0;i<x.a.size();i++)x.a[i]+=y.a[i];
+        LW_SCOPE("det.residual");
+        auto dst=x.a.data();
+        auto src=y.a.data();
+        ranges(x.n,[&](int first,int last){
+            for(int i=first*x.n*x.c;i<last*x.n*x.c;i++)dst[i]+=src[i];
+        });
     }
     T stem(T x)const{
         S p="backbone.features.stem.stem";
@@ -296,6 +377,7 @@ struct Net {
         auto reduced=conv(x,p+"3.conv",2,nullptr,&sources);
         x=T(0,0);
         b=T(0,0);
+        arena.slots.clear();
         return block(bn(std::move(reduced),p+"3.bn"),p+"4");
     }
     T stage(T x,int s)const{
@@ -317,12 +399,17 @@ struct Net {
             auto reduced=conv(x,q+".aggregation.0.conv",1,nullptr,&sources);
             layers.clear();
             if(!b)x=T(0,0);
+            // The next projection has different channel counts. Do not
+            // retain the concatenation inputs past their last consumer.
+            if(s<2)arena.slots.clear();
             reduced=bn(std::move(reduced),q+".aggregation.0.bn");
             auto y=block(reduced,q+".aggregation.1");
             if(b)add(y,x);
             x=std::move(y);
         }
         if(s){
+            arena.slots.clear();
+            LW_SCOPE("det.adapter");
             S a="backbone.dcn_adapters."+n+".";
             auto y=bn(conv(x,a+"reduce"),a+"bn1");
             auto d=bias(y,a+"dcn.conv_offset");
@@ -340,7 +427,7 @@ struct Net {
         const auto& biases=get(name+".bias");
         if(x.n!=100 || x.c!=channels || packed.size()!=oc*k || biases.size()!=oc)
             throw std::logic_error("unexpected DET head shape");
-        T out(side,oc);
+        T out(side,oc,&arena);
         ranges(side,[&](int begin,int end){
             // Per-worker halo and three rotating rows, including zero side borders.
             V ring(3*pitch),patch(4*k);
@@ -388,9 +475,20 @@ struct Net {
         return out;
     }
     T forward(T x)const{
-        x=stem(std::move(x));
-        for(int s=0;s<3;s++)x=stage(std::move(x),s);
-        x=bias(bias(x,"neck.lateral_convs.0.conv"),"neck.fpn_convs.0.conv");
+        {
+            LW_SCOPE("det.backbone");
+            x=stem(std::move(x));
+            for(int s=0;s<3;s++){
+                arena.slots.clear();
+                x=stage(std::move(x),s);
+            }
+            arena.slots.clear();
+        }
+        {
+            LW_SCOPE("det.neck");
+            x=bias(bias(x,"neck.lateral_convs.0.conv"),"neck.fpn_convs.0.conv");
+        }
+        LW_SCOPE("det.head");
         auto head=stream_head(x);
         return bias(head,"bbox_head.cls_convs.1.conv",true);
     }
@@ -406,26 +504,28 @@ struct Box {
 };
 }
 std::vector<Region> Detector::detect(const rec::Crop& img)const{
+    LW_SCOPE("det");
     rec::plan({img});
     if(img.h<2||img.w<2)return {};
     double scale=1600./std::max(img.h,img.w);
     int h=std::max(1,int(std::nearbyint(scale*img.h))),w=std::max(1,int(std::nearbyint(scale*img.w)));
+    Net net{*this,cpu};
     T a(0,0),b(0,0),coeff(0,0);
 #ifdef LWOCR_ENABLE_VULKAN
     if(graph){
-        auto maps=graph->detect(prepare(img,h,w).a);
-        a.a=std::move(maps[0]);
-        b.a=std::move(maps[1]);
-        coeff.a=std::move(maps[2]);
+        auto maps=graph->detect(prepare(img,h,w).a.values);
+        a.a.values=std::move(maps[0]);
+        b.a.values=std::move(maps[1]);
+        coeff.a.values=std::move(maps[2]);
     }else
 #endif
     {
-        Net net{*this,cpu};
         auto t=net.forward(prepare(img,h,w));
         a=net.bias(t,"bbox_head.out_conv_cls_dense");
         b=net.bias(t,"bbox_head.out_conv_cls_sparse");
         coeff=net.bias(t,"bbox_head.out_conv_reg_sparse");
     }
+    LW_SCOPE("det.geometry");
     std::vector<std::pair<float,int>> candidates;
     for(int y=0;y*4<h;y++)for(int x=0;x*4<w;x++){
         int i=y*400+x;

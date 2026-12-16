@@ -40,3 +40,47 @@ python tools/perf/run_ab.py --base $base --candidate $dll --threads 8 --mode ful
 ```
 
 每次指定新输出目录。默认预热 2 次、测 7 次、3 轮。可选模式为 ctc、ar、det、full、full-ar。通过 --batch 重复同一输入测试 REC 吞吐，耗时按请求统计。每轮 JSON 保留输入、模型、DLL 哈希、计时和输出。raw 中前 warmup 项属于预热，stages_ms 顺序与 lwocr_timing 一致。旧 DLL 缺少 ISA 查询时 actual 为 null。输出不一致时脚本报错并保留原始数据。
+
+## 2026-12-16 整页 CPU 第二轮
+
+基线 cf37a65，候选 DLL SHA-256 为 ff7c9da29dba33a772db43a21aa1cf0ed60d4e4efc055524d569ab18d8b106e9。检测的 NHWC 内部窗口按行复制，边界、拼接和 DCN 保留原路径。AVX2 向量化 BN 和注意力归一化，四个查询复用同一组值。保留 FP64 求和及原始归约顺序。
+
+同机 500×500 商品页，16 行，FP32 AUTO，8 线程，完整 CTC。每进程冷启动后预热 1 次、测量 2 次，三轮 AB、BA、AB。各轮基线和新版分别为 3120.75 / 2912.55、3244.05 / 3103.59、3215.78 / 3041.43 ms。配对加速比中位数 1.057×。进程峰值工作集中位数从 397.1 增至 399.3 MiB。短样本结果仅适用于本次环境。
+
+```powershell
+python tools/perf/run_ab.py --base build/perf-cpu/cf37a65.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --threads 8 --warmup 1 --iterations 2 --rounds 3 --output build/whole-1 build/page/page.ppm
+```
+
+## 2026-12-16 | Whole-page CPU measurements
+
+Windows x64, Ryzen 7 7735H, MSVC Release, AUTO, FP32, 8 threads, full CTC, 500×500 product page (16 lines). Same official weights, character set and resolution policy. Candidate SHA-256 `d946a8f36976d28eb59116c31d70ca4f50c1b16eddd28818d08852c483038459`. Three alternating process pairs per baseline, one warm-up after cold inference and two measured calls. Speedups are medians of within-pair ratios. Compare within each row because CPU speed varies across runs.
+
+| Reference | Median ms reference → candidate | Paired speedup | Peak WS MiB | Private MiB | Load ms |
+|---|---:|---:|---:|---:|---:|
+| v1.0.0 | 2323.43 → 1919.98 | 1.206× | 480.0 → 392.1 | 110.5 → 139.8 | 70.2 → 108.7 |
+| cf37a65 | 2581.13 → 2023.92 | 1.275× | 397.9 → 392.9 | 149.5 → 142.3 | 112.6 → 111.0 |
+
+The 20-page regression corpus (including generated pages) matched all 283 result records from v1.0.0. This measures parity, not ground-truth CER. Separate runs on that set are excluded from speedup claims.
+
+### Profiling
+
+Use a separate MSVC static CRT build. Run a single process per trace file. The summary reads the last request.
+
+```powershell
+cmake -S . -B build/trace -G "Visual Studio 17 2022" -A x64 -DLWOCR_ENABLE_VULKAN=OFF -DCMAKE_CXX_FLAGS=/DLWOCR_TRACE=1
+cmake --build build/trace --config Release --target lw_openocr --parallel
+$env:LWOCR_TRACE_FILE = Join-Path (Get-Location) 'build/trace/final.csv'
+python tools/perf/run_ab.py --base build/perf-cpu/cf37a65.dll --candidate build/trace/Release/lw_openocr.dll --threads 8 --mode full --warmup 0 --iterations 1 --output build/unused --child candidate build/page/page.ppm
+python tools/perf/summarize_trace.py build/trace/final.csv --threads 8
+```
+
+CSV fields are lane, operation, layer, start/end ns, requested bytes, calls and three dimensions (line index/height/width for line events). Wall time merges overlapping intervals within each operation. Summed time counts parallel tasks separately. Both are inclusive. Allocation counters track ordinary C++ new requests in the DLL, exclude trace storage and do not measure live memory. The total adds only non-caller worker allocations to the caller scope. Occupancy counts time inside line tasks, including stalls. Tail time measures the interval between a lane's final line and batch completion. Nested modules overlap. Fused BN is included in convolution and Softmax in attention.
+
+```powershell
+python tools/perf/run_ab.py --base build/perf-cpu/cf37a65.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --threads 8 --warmup 1 --iterations 2 --rounds 3 --output build/whole-5 build/page/page.ppm
+if($LASTEXITCODE){exit 1}
+python tools/perf/run_ab.py --base build/perf-base/Release/lw_openocr.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --threads 8 --warmup 1 --iterations 2 --rounds 3 --output build/whole-5v1 build/page/page.ppm
+if($LASTEXITCODE){exit 1}
+python build/perf-compare.py whole-5 whole-5v1
+
+```

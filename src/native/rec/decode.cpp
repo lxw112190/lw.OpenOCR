@@ -79,6 +79,7 @@ Result decode(const Vec& logits,const std::vector<std::string>& chars) {
 }
 
 std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch,lwocr_timing* timing) const {
+    LW_SCOPE("rec");
     std::vector<Result> results(images.size());
     struct Job {size_t index;int h,w;};
     std::vector<Job> jobs;
@@ -93,9 +94,10 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         if(index>=jobs.size())break;
         auto group=jobs[index];
         size_t i=group.index;
+        LW_SCOPE("line","",int(i),group.h,group.w);
         using Clock=std::chrono::steady_clock;
         auto t0=Clock::now();
-        auto input=preprocess(images[i]);
+        auto input=[&]{LW_SCOPE("resize");return preprocess(images[i]);}();
         auto t1=Clock::now();
         Clock::time_point t2;
         Vec logits;
@@ -107,11 +109,12 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         }else
 #endif
         {
-            auto x=stem->run(input,group.h,group.w);
+            auto x=[&]{LW_SCOPE("stem");return stem->run(input,group.h,group.w);}();
             logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar);
-            if(ar)generated=encoder->generate(logits);
+            if(ar){LW_SCOPE("ar");generated=encoder->generate(logits);}
         }
         auto t3=Clock::now();
+        LW_SCOPE("decode");
         if(ar){
             double sum=0;
             size_t count=0;
