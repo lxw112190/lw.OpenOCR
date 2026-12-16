@@ -43,6 +43,76 @@ void avx_local(const float* x,const float* w,const float* b,float* z,int h,int w
         }
     }
 }
+// Evaluate exp in double precision, then round once to float. Inputs near
+// a float midpoint use the CRT: expf and float(exp(double(x))) can differ.
+// Limit this path to the validated Windows x64 static CRT.
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_DLL) && !defined(__clang__)
+#define LWOCR_AVX_CRT_EXP 1
+static inline __m256d exp_reduced(__m256d x){
+    const auto k=_mm256_round_pd(_mm256_mul_pd(x,_mm256_set1_pd(1.4426950408889634)),
+                                  _MM_FROUND_TO_NEAREST_INT|_MM_FROUND_NO_EXC);
+    const auto r=_mm256_sub_pd(x,_mm256_mul_pd(k,_mm256_set1_pd(0.6931471805599453)));
+    const auto r2=_mm256_mul_pd(r,r);
+    const auto r4=_mm256_mul_pd(r2,r2);
+    // Degree ten Taylor on [-log(2)/2,log(2)/2], grouped by powers of r².
+    auto pair=[&](double a,double b){
+        return _mm256_add_pd(_mm256_set1_pd(a),_mm256_mul_pd(r,_mm256_set1_pd(b)));
+    };
+    auto low=_mm256_add_pd(pair(1.,1.),_mm256_mul_pd(r2,pair(.5,1./6)));
+    auto mid=_mm256_add_pd(pair(1./24,1./120),_mm256_mul_pd(r2,pair(1./720,1./5040)));
+    auto high=_mm256_add_pd(pair(1./40320,1./362880),_mm256_mul_pd(r2,_mm256_set1_pd(1./3628800)));
+    auto poly=_mm256_add_pd(low,_mm256_mul_pd(r4,_mm256_add_pd(mid,_mm256_mul_pd(r4,high))));
+    auto exponent=_mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(_mm256_add_pd(k,_mm256_set1_pd(1023.))));
+    return _mm256_mul_pd(poly,_mm256_castsi256_pd(_mm256_slli_epi64(exponent,52)));
+}
+
+static inline __m128 exp4(__m128 input){
+    const auto bits=_mm_castps_si128(input);
+    const auto magnitude=_mm_and_si128(bits,_mm_set1_epi32(0x7fffffff));
+    // Restrict reduction to |x| <= 80. Reject nonfinite lanes before conversion.
+    if(!_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(magnitude,_mm_set1_epi32(0x42a00000))))){
+        const auto y=exp_reduced(_mm256_cvtps_pd(input));
+        // 52 - 23 = 29 discarded bits. Guard ±1/512 ulp about the midpoint.
+        auto fraction=_mm256_and_si256(_mm256_castpd_si256(y),_mm256_set1_epi64x((1<<29)-1));
+        auto delta=_mm256_abs_epi32(_mm256_sub_epi32(fraction,_mm256_set1_epi32(1<<28)));
+        auto close=_mm256_cmpgt_epi32(_mm256_set1_epi32(1<<20),delta);
+        if(_mm256_movemask_epi8(close)==0)return _mm256_cvtpd_ps(y);
+    }
+    float lane[4];
+    _mm_storeu_ps(lane,input);
+    for(float& x:lane)x=std::exp(x);
+    return _mm_loadu_ps(lane);
+}
+#endif
+
+void avx_exp(float* data,int count,float shift){
+    int i=0;
+#ifdef LWOCR_AVX_CRT_EXP
+    if(_MM_GET_ROUNDING_MODE()==_MM_ROUND_NEAREST){
+        const auto bias=_mm_set1_ps(shift);
+        for(;i+4<=count;i+=4){
+            auto x=_mm_sub_ps(_mm_loadu_ps(data+i),bias);
+            _mm_storeu_ps(data+i,exp4(x));
+        }
+    }
+#endif
+    for(;i<count;i++)data[i]=std::exp(data[i]-shift);
+}
+
+void avx_swiglu(float* gate,const float* value,int count){
+    int i=0;
+#ifdef LWOCR_AVX_CRT_EXP
+    if(_MM_GET_ROUNDING_MODE()==_MM_ROUND_NEAREST){
+        for(;i+4<=count;i+=4){
+            auto x=_mm_loadu_ps(gate+i);
+            auto denom=_mm_add_ps(_mm_set1_ps(1.f),exp4(_mm_xor_ps(x,_mm_set1_ps(-0.f))));
+            _mm_storeu_ps(gate+i,_mm_mul_ps(_mm_div_ps(x,denom),_mm_loadu_ps(value+i)));
+        }
+    }
+#endif
+    for(;i<count;i++)gate[i]=gate[i]/(1.f+std::exp(-gate[i]))*value[i];
+}
+
 // Eight queries per block. Keep exp and the FP64 sum in the original order.
 void avx_attention8(float* dots,const float* values,float* dst,int n,int stride){
     {
@@ -60,7 +130,7 @@ void avx_attention8(float* dots,const float* values,float* dst,int n,int stride)
             _mm256_storeu_ps(peaks,high);
             float peak=peaks[0];
             for(int j=1;j<8;j++)if(peaks[j]>peak)peak=peaks[j];
-            for(int j=0;j<n;j++)row[j]=std::exp(row[j]-peak);
+            avx_exp(row,n,peak);
             double total=0;
             for(int j=0;j<n;j++)total+=row[j];
             const auto scale=_mm256_set1_pd(total);

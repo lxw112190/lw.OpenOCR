@@ -115,3 +115,30 @@ python tools/perf/run_ab.py --base build/perf-cpu/8a1d0b5.dll --candidate build/
 20 页（含合成页）共 283 个区域，8 线程逐页交替，首轮总计 33.55 → 30.80 秒，反向轮 33.92 → 31.70 秒。两轮总耗时比 1.080×，逐页两轮速度比取中位数后 20/20 页加快。逐项核对文本、分数、多边形和四边形一致。这是回归一致性检查，不代表有人工标注的识别准确率。
 
 首次多页测试与 CTest 重叠。单独整批执行时，基线两轮 35.76 和 58.94 秒，时序波动明显。新增 `--interleave` 选项，让两个独立进程分别保持模型，每页串行测量，逐页及逐轮交换顺序，以缩短同一页两次测量的间隔。两进程同时驻留时系统内存总需求更高，表中单图内存沿用原有独立进程测法。
+
+## 2026-12-16 | AVX2 Softmax 与 SwiGLU
+
+基线 `03c8dd6`，候选 DLL SHA-256 `5836e8c68d9520e3afa2b3bb69c94a6989160807ec0abb5a75847445f1eaadae`。本地 Ryzen 7 7735H，Windows x64、MSVC 19.40、Release、CPU AUTO、8 线程。模型、预处理、字典、归约顺序未变。
+
+### 数值校验
+
+- Windows x64 MSVC 静态 CRT、AVX2、就近舍入下，每批四个 FP32 指数输入在 FP64 中做范围缩减，在半个 ln(2) 的区间上用十次多项式求值并恢复指数。结果接近 FP32 舍入中点（距离小于 1/512 ULP）时，整组回到原有 expf。非有限值、绝对值大于 80 的输入和尾项同样回退。其他工具链继续使用标准库。
+- `rec_tests.exe --exhaustive-exp` 对 [-80,80] 的 2,235,564,034 个 FP32 位模式逐一对比本机 CRT，包含两种零。每个输入与三个零组队，避免相邻输入触发整组回退而掩盖差异。实测零差异。这只验证了当前工具链、机器和舍入模式。Windows Release 的 CTest 增加 `avx_exp_crt_parity`，不支持该实现时跳过。
+- GELU 保留原有 erf。抽查显示直接用双精度 erf 再转回 FP32 无法复现原有输出。未启用 fast-math、FMA 或模型近似。
+
+### 复测
+
+基线库应从未修改的 03c8dd6 Release 构建保存。两进程预载后串行轮流执行，每页交换先后，第二轮反向，每个进程计时前执行一次冷调用。使用未创建过的输出目录。
+
+```powershell
+cmake --build build/perf-cpu --config Release --parallel
+ctest --test-dir build/perf-cpu -C Release --output-on-failure
+$sample=@('build/page/page.ppm')*6
+python tools/perf/run_ab.py --base build/perf-cpu/03c8dd6.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --interleave --threads 8 --warmup 0 --iterations 1 --rounds 2 --output build/math-2 $sample
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+python tools/perf/run_ab.py --base build/perf-cpu/03c8dd6.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --interleave --threads 8 --warmup 0 --iterations 1 --rounds 2 --output build/math-pages $pages
+```
+
+同一商品页的 12 对样本有 9 对加快，配对速度比中位数 1.048×，范围 0.554～1.091×。实际累计时间 32.24 → 32.81 秒。单页时间在测试过程中发生明显波动，不能据此判断单页吞吐稳定改善。
+
+20 页回归集含合成页，8 线程，40 次逐页配对有 36 次加快。逐页两轮速度比取中位数后 19/20 页加快，page-00 为 0.952×。首轮总耗时 61.29 → 57.52 秒，反向轮 58.20 → 56.45 秒，两轮合计 119.50 → 113.97 秒（缩短 4.62%）。两轮峰值工作集平均 399.4 → 398.3 MiB，结束时私有内存平均 180.5 → 184.5 MiB。283 条结果的文字、分数和坐标逐项一致。该检查验证输出一致性，未重新测量真实标注上的 CER。

@@ -7,6 +7,8 @@ namespace lw::rec {
 #if defined(_M_X64) || defined(__x86_64__)
 void avx_depthwise(const float*,const float*,float*,int,int,int,int,int,int,int);
 void avx_local(const float*,const float*,const float*,float*,int,int,int);
+void avx_exp(float*,int,float);
+void avx_swiglu(float*,const float*,int);
 void avx_attention8(float*,const float*,float*,int,int);
 void avx_pool2_row(float* row,const float* below,int width);
 void avx_sample(const float* top,const float* bottom,float* dst,int pitch,int count,

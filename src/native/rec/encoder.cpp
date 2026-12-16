@@ -343,6 +343,10 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
     value=linear(z,name+".mlp.w3",c,hidden,false,std::move(value));
     {
         LW_SCOPE("swiglu");
+#if defined(_M_X64) || defined(__x86_64__)
+        if(cpu.avx2())avx_swiglu(gate.data(),value.data(),int(gate.size()));
+        else
+#endif
         for(size_t i=0;i<gate.size();++i)
             gate[i]=gate[i]/(1.f+std::exp(-gate[i]))*value[i];
     }

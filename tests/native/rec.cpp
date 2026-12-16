@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <cstring>
+#include <thread>
 #include <stdexcept>
 #include <fstream>
 #include <iostream>
@@ -67,6 +69,59 @@ static bool check_avx_blocks(){
     return true;
 }
 
+static bool check_exp_paths(){
+#if defined(_M_X64) || defined(__x86_64__)
+    if(!lw::auto_cpu().avx2())return true;
+    for(int n:{1,3,4,5,17,32771}){
+        Vec input(n),value(n);
+        for(int i=0;i<n;i++){
+            input[i]=float((i*9137)%33001-16500)/210;
+            value[i]=float(i%97-48)/27;
+        }
+        const float edges[]={0.f,-0.f,-80.f,80.f,-96.f,81.f,-105.f,89.f};
+        std::copy_n(edges,std::min(n,8),input.data());
+        Vec gate=input;
+        avx_swiglu(gate.data(),value.data(),n);
+        for(int i=0;i<n;i++){
+            float ref=input[i]/(1.f+std::exp(-input[i]))*value[i];
+            if(gate[i]!=ref)return false;
+        }
+        for(float shift:{0.f,1.25f}){
+            Vec out=input;
+            avx_exp(out.data(),n,shift);
+            for(int i=0;i<n;i++)if(out[i]!=std::exp(input[i]-shift))return false;
+        }
+    }
+#endif
+    return true;
+}
+
+// Use three exact zeros so no adjacent near-midpoint lane can mask a mismatch.
+static int exhaustive_exp(){
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_DLL) && !defined(__clang__)
+    if(lw::auto_cpu().avx2()){
+        std::atomic<unsigned> failures{0};
+        std::vector<std::thread> workers;
+        for(unsigned lane=0;lane<8;lane++)workers.emplace_back([&,lane]{
+            for(unsigned i=lane;i<=0x42a00000u;i+=8)for(unsigned sign:{0u,0x80000000u}){
+                unsigned bits=i|sign;
+                float x;
+                std::memcpy(&x,&bits,sizeof(x));
+                float v[]={x,0,0,0};
+                avx_exp(v,4,0);
+                if(v[0]!=std::exp(x) && failures.fetch_add(1)==0)
+                    std::cerr<<"exp mismatch at float bits "<<std::hex<<bits<<"\n";
+            }
+        });
+        for(auto& worker:workers)worker.join();
+        std::cout<<"FP32 [-80,80] mismatches: "<<failures.load()<<"\n";
+        return failures?1:0;
+    }
+#endif
+    std::cout<<"Skipping Windows x64 static CRT AVX2 test\n";
+    return 77;
+}
+
 static bool check_attention() {
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
@@ -123,7 +178,8 @@ static bool check_pool() {
 }
 
 int main(int argc,char** argv) {
-    if(argc==1 && (!check_avx_blocks() || !check_attention() || !check_pool()))return 23;
+    if(argc==2 && std::string(argv[1])=="--exhaustive-exp")return exhaustive_exp();
+    if(argc==1 && (!check_exp_paths() || !check_avx_blocks() || !check_attention() || !check_pool()))return 23;
     uint8_t pixels[64]={255,0,0,255,0,0,0,0,255,0,0,255,0,0};
     Crop c{pixels,14,8,2,2,Format::RGB};
     auto rgb=preprocess(c);
