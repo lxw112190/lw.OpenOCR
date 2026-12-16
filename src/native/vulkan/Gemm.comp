@@ -1,0 +1,42 @@
+#version 450
+#include "common.glsl"
+// M rows x N channels. Implicit im2col reads NHWC, weights are packed K by N.
+layout(local_size_x=8,local_size_y=8) in;
+shared float left[16][33],right[16][32];
+float inputAt(uint r,uint k){
+    if(p[6]==1)return a[p[0]+r*p[5]+k];
+    uint side=p[6],ic=p[7],w=p[8],h=p[9],ow=p[10];
+    uint tap=k/ic,ch=k%ic;
+    uint x=r%ow*p[11]+tap%side-(side-1)/2;
+    uint y=r/ow*p[12]+tap/side-(side-1)/2;
+    if(x>=w||y>=h)return 0;
+    return a[p[0]+(y*w+x)*ic+ch];
+}
+void main(){
+    uint M=p[3],N=p[4],K=p[5];
+    uint x=gl_LocalInvocationID.x,y=gl_LocalInvocationID.y;
+    uint row=gl_WorkGroupID.y*32,col=gl_WorkGroupID.x*32;
+    vec4 sum[4];
+    for(int j=0;j<4;j++)sum[j]=vec4(0);
+    for(uint base=0;base<K;base+=16){
+        for(uint i=gl_LocalInvocationIndex;i<512;i+=64){
+            uint m=row+i/16,k=base+i%16;
+            left[i%16][i/16]=m<M&&k<K?inputAt(m,k):0;
+            uint c=col+i%32,b=base+i/32;
+            right[i/32][i%32]=c<N&&b<K?a[p[1]+b*N+c]:0;
+        }
+        barrier();
+        for(uint i=0;i<16;i++){
+            vec4 w=vec4(right[i][x],right[i][x+8],right[i][x+16],right[i][x+24]);
+            for(uint j=0;j<4;j++)sum[j]+=left[i][y+8*j]*w;
+        }
+        barrier();
+    }
+    for(uint j=0;j<4;j++){
+        uint r=row+y+8*j;
+        if(r<M)for(uint i=0;i<4;i++){
+            uint c=col+x+8*i;
+            if(c<N)a[p[2]+r*N+c]=sum[j][i]+(p[13]!=0?a[p[13]+c]:0);
+        }
+    }
+}

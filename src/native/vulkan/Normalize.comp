@@ -1,0 +1,29 @@
+#version 450
+#include "common.glsl"
+layout(local_size_x=128) in;
+shared float tmp[128];
+float reduce(float z,uint t){
+    tmp[t]=z;
+    barrier();
+    for(uint n=64;n>0;n>>=1){
+        if(t<n)tmp[t]+=tmp[t+n];
+        barrier();
+    }
+    return tmp[0];
+}
+void main(){
+    uint t=gl_LocalInvocationID.x,c=p[2],i=gl_WorkGroupID.x*c;
+    float mean=0,s=0;
+    if(p[4]!=0){
+        for(uint j=t;j<c;j+=128)s+=a[p[0]+i+j];
+        mean=reduce(s,t)/float(c);
+        barrier();
+    }
+    s=0;
+    for(uint j=t;j<c;j+=128){
+        float x=a[p[0]+i+j]-mean;
+        s+=x*x;
+    }
+    float inv=inversesqrt(reduce(s,t)/float(c)+1e-6);
+    for(uint j=t;j<c;j+=128)a[p[1]+i+j]=(a[p[0]+i+j]-mean)*inv*a[p[3]+j]+(p[4]!=0?a[p[4]+j]:0);
+}

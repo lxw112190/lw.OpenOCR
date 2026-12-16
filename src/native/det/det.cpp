@@ -1,0 +1,443 @@
+#include <future>
+#include "tile.h"
+#include "det.h"
+#ifdef LWOCR_ENABLE_VULKAN
+#include "graph.h"
+#endif
+#include "det_schema.inc"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <numeric>
+#include <tuple>
+
+
+namespace lw::det {
+Detector::Detector(const Path& dir,int threads):weights(dir/"model.safetensors"),workers(threads){
+    auto schema=Json::parse(det_schema);
+    if(std::filesystem::file_size(dir/"config.json")>65536 ||
+       Json::parse(std::ifstream(dir/"config.json"))!=schema.at("config"))
+        throw std::runtime_error("unsupported detector config");
+    for(auto& [name,t]:schema.at("weights").items()){
+        auto v=weights.require(name);
+        if(v.shape!=t[1].get<std::vector<size_t>>() || v.f32!=(t[0]=="F32"))
+            throw std::runtime_error("wrong detector tensor "+name);
+    }
+}
+namespace {
+using V=std::vector<float>;
+using S=std::string;
+struct T {
+    int n,c;
+    V a;
+    T(int n,int c):n(n),c(c),a(size_t(n)*n*c){}
+    const float* at(int y,int x)const{return &a[(y*n+x)*c];}
+    float get(int y,int x,int k)const{return unsigned(y)<unsigned(n)&&unsigned(x)<unsigned(n)?at(y,x)[k]:0;}
+};
+struct Tap {int start;std::vector<int> w;};
+std::vector<Tap> taps(int src,int dst){
+    std::vector<Tap> out(dst);
+    double step=double(src)/dst, radius=std::max(step,1.);
+    for(int i=0;i<dst;i++){
+        auto& t=out[i];
+        double mid=(i+.5)*step;
+        t.start=std::max(0,int(mid-radius+.5));
+        int end=std::min(src,int(mid+radius+.5));
+        auto weight=[&](int k){return std::max(0.,1-std::abs((k-mid+.5)/radius));};
+        double sum=0;
+        for(int k=t.start;k<end;k++)sum+=weight(k);
+        for(int k=t.start;k<end;k++)t.w.push_back(int(weight(k)/sum*(1<<22)+.5));
+    }
+    return out;
+}
+T prepare(const rec::Crop& a,int h,int w){
+    auto xs=taps(a.w,w),ys=taps(a.h,h);
+    T t(1600,3);
+    // Consecutive output rows reuse horizontally resampled source lines.
+    // Round each pass independently, as in the reference image transform.
+    std::vector<int64_t> row(3*w);
+    std::array<std::vector<int>,2> cache{std::vector<int>(3*w),std::vector<int>(3*w)};
+    int cached[2]={-1,-1};
+    auto horizontal=[&](int iy) -> const std::vector<int>& {
+        auto& dst=cache[iy%2];
+        if(cached[iy%2]==iy)return dst;
+        const auto* src=a.data+size_t(iy)*a.stride;
+        bool gray=a.format==rec::Format::Gray;
+        bool bgr=a.format==rec::Format::BGR;
+        for(int x=0;x<w;x++){
+            auto& filter=xs[x];
+            auto* p=src+filter.start*(gray?1:3);
+            int64_t r=1<<21,g=r,b=r;
+            for(int64_t weight:filter.w){
+                r+=p[0]*weight;
+                if(!gray){
+                    g+=p[1]*weight;
+                    b+=p[2]*weight;
+                }
+                p+=gray?1:3;
+            }
+            dst[3*x]=int((bgr?b:r)>>22);
+            dst[3*x+1]=int((gray?r:g)>>22);
+            dst[3*x+2]=int((gray||bgr?r:b)>>22);
+        }
+        cached[iy%2]=iy;
+        return dst;
+    };
+    for(int y=0;y<h;y++){
+        std::fill(row.begin(),row.end(),1<<21);
+        int iy=ys[y].start;
+        for(int64_t wy:ys[y].w){
+            auto& src=horizontal(iy++);
+            for(int j=0;j<3*w;j++)row[j]+=src[j]*wy;
+        }
+        float* dst=t.a.data()+y*4800;
+        for(int j=0;j<3*w;j+=3){
+            dst[j]=(float(row[j]>>22)-123.675f)/58.395f;
+            dst[j+1]=(float(row[j+1]>>22)-116.28f)/57.12f;
+            dst[j+2]=(float(row[j+2]>>22)-103.53f)/57.375f;
+        }
+    }
+    return t;
+}
+float sigmoid(float x){return 1.f/(1.f+std::exp(-x));}
+// A deformable group shares one grid location and mask for all its channels.
+void sample_group(const T& t,float y,float x,float mask,int start,int count,float* dst){
+    if(!(x>-1&&x<t.n&&y>-1&&y<t.n)){
+        std::fill_n(dst,count,0.f);
+        return;
+    }
+    int i=int(std::floor(y)),j=int(std::floor(x));
+    float u=x-j,v=y-i;
+    if(i>=0 && j>=0 && i+1<t.n && j+1<t.n){
+        auto a=t.at(i,j)+start,b=t.at(i,j+1)+start;
+        auto c=t.at(i+1,j)+start,d=t.at(i+1,j+1)+start;
+        for(int k=0;k<count;k++)
+            dst[k]=((1-v)*((1-u)*a[k]+u*b[k])+v*((1-u)*c[k]+u*d[k]))*mask;
+    }else{
+        for(int k=0;k<count;k++){
+            int ch=start+k;
+            dst[k]=((1-v)*((1-u)*t.get(i,j,ch)+u*t.get(i,j+1,ch))
+                      +v*((1-u)*t.get(i+1,j,ch)+u*t.get(i+1,j+1,ch)))*mask;
+        }
+    }
+}
+struct Net {
+    const Weights& weights;
+    int workers;
+    // Each task owns complete output tiles. Finish before the next layer.
+    template<class F> void ranges(int count,F fn)const{
+        int parts=std::min(workers,count);
+        if(parts<=1){fn(0,count);return;}
+        std::vector<std::future<void>> tasks;
+        for(int i=1;i<parts;i++)
+            tasks.emplace_back(std::async(std::launch::async,fn,count*i/parts,count*(i+1)/parts));
+        fn(0,count/parts);
+        for(auto& task:tasks)task.get();
+    }
+    V get(const S& key)const{return weights.require("model."+key).copy_f32();}
+    T conv(const T& x,const S& name,int stride=1,const T* offset=nullptr,
+           const std::vector<const T*>* sources=nullptr)const{
+        auto v=weights.require("model."+name+".weight");
+        int oc=int(v.shape[0]),ic=int(v.shape[1]),k=int(v.shape[2]),pad=(k-1)/2;
+        V a=v.copy_f32();
+        T out(x.n/stride,oc);
+        if(ic==1){
+            if(oc!=x.c)throw std::runtime_error("depthwise");
+#if defined(_M_X64) || defined(__x86_64__)
+            if(oc%32==0 && rec::has_avx2()){
+                V taps(a.size());
+                for(int i=0;i<k*k;i++)for(int ch=0;ch<oc;ch++)
+                    taps[i*oc+ch]=a[ch*k*k+i];
+                ranges(out.n,[&](int begin,int end){
+                    rec::avx_depthwise(x.a.data(),taps.data(),out.a.data(),x.n,out.n,
+                                       oc,k,stride,begin,end);
+                });
+                return out;
+            }
+#endif
+            ranges(out.n,[&](int begin,int end){
+            for(int y=begin;y<end;y++)for(int j=0;j<out.n;j++)for(int c=0;c<oc;c++){
+                float sum=0;
+                for(int i=0;i<k*k;i++)sum+=a[c*k*k+i]*x.get(y*stride+i/k-pad,j*stride+i%k-pad,c);
+                out.a[(y*out.n+j)*oc+c]=sum;
+            }
+            });
+            return out;
+        }
+        int input_channels=x.c;
+        if(sources){
+            input_channels=0;
+            for(auto src:*sources){
+                if(src->n!=x.n)throw std::logic_error("concat shape");
+                input_channels+=src->c;
+            }
+        }
+        if(ic!=input_channels)throw std::runtime_error(name);
+        int m=k*k*ic,n=(oc+7)&~7;
+        V pack(n*m);
+        for(int o=0;o<oc;o++)for(int i=0;i<m;i++)
+            pack[o/8*8*m+i*8+o%8]=a[(o*ic+i%ic)*k*k+i/ic];
+        static const bool wide=rec::has_avx2();
+        int tile=wide && (out.n*out.n)%8==0?8:4;
+        ranges(out.n*out.n/tile,[&](int begin,int end){
+        const bool direct=k==1 && !sources && stride==1;
+        V patch(direct?0:tile*m),dst(n==oc?0:tile*n);
+        // A 24-row group replaces three 8-row tiles with four 6-row tiles.
+        int limit=end*tile;
+        int split=begin*tile;
+        if(tile==8 && n%16==0)split+=(limit-split)/24*24;
+        for(int r=begin*tile;r<limit;){
+            int rows=r<split?6:tile;
+            if(!direct)for(int l=0;l<rows;l++){
+                int y=(r+l)/out.n,j=(r+l)%out.n;
+                for(int t=0;t<k*k;t++){
+                    int iy=y*stride+t/k-pad,ix=j*stride+t%k-pad;
+                    float* p=&patch[l*m+t*ic];
+                    if(offset){
+                        auto d=offset->at(y,j);
+                        for(int g=0;g<2;g++){
+                            int pos=g*9+t;
+                            auto grid=[&](float z){return (((z+.5f)*2/x.n-1)+1)*x.n*.5f-.5f;};
+                            float sy=grid(iy+d[2*pos]),sx=grid(ix+d[2*pos+1]),mask=sigmoid(d[36+pos]);
+                            sample_group(x,sy,sx,mask,g*ic/2,ic/2,p+g*ic/2);
+                        }
+                    }else if(iy<0||ix<0||iy>=x.n||ix>=x.n)std::fill_n(p,ic,0.f);
+                    else if(sources){
+                        for(auto src:*sources){
+                            std::copy_n(src->at(iy,ix),src->c,p);
+                            p+=src->c;
+                        }
+                    }else std::copy_n(x.at(iy,ix),ic,p);
+                }
+            }
+            const float* input=direct?&x.a[r*ic]:patch.data();
+            float* output=n==oc?&out.a[r*oc]:dst.data();
+#if defined(_M_X64) || defined(__x86_64__)
+            if(rows==6)rec::avx_sixteen(input,pack.data(),output,m,n);
+            else if(rows==8)rec::avx_rows(input,pack.data(),output,m,n,8);
+            else
+#endif
+            rec::dot4(input,pack.data(),output,m,n);
+            if(n!=oc)for(int l=0;l<rows;l++)std::copy_n(&dst[l*n],oc,&out.a[(r+l)*oc]);
+            r+=rows;
+        }
+        });
+        return out;
+    }
+    T bn(T x,const S& name,bool relu=true)const{
+        auto m=get(name+".running_mean"),v=get(name+".running_var"),a=get(name+".weight"),b=get(name+".bias");
+        for(int i=0;i<x.c;i++)a[i]/=std::sqrt(v[i]+1e-5f);
+        ranges(x.n,[&](int begin,int end){
+          for(int i=begin*x.n*x.c;i<end*x.n*x.c;i+=x.c)for(int c=0;c<x.c;c++){
+            float z=(x.a[i+c]-m[c])*a[c]+b[c];
+            x.a[i+c]=relu?std::max(z,0.f):z;
+          }
+        });
+        return x;
+    }
+    T block(const T& x,const S& name,int stride=1,bool relu=true)const{
+        return bn(conv(x,name+".conv",stride),name+".bn",relu);
+    }
+    T bias(const T& x,const S& name,bool relu=false)const{
+        auto z=conv(x,name);
+        auto b=get(name+".bias");
+        ranges(z.n,[&](int begin,int end){
+            for(int i=begin*z.n*z.c;i<end*z.n*z.c;i+=z.c)for(int c=0;c<z.c;c++){
+                float t=z.a[i+c]+b[c];
+                z.a[i+c]=relu?std::max(t,0.f):t;
+            }
+        });
+        return z;
+    }
+    void add(T& x,const T& y)const{
+        for(size_t i=0;i<x.a.size();i++)x.a[i]+=y.a[i];
+    }
+    T stem(T x)const{
+        S p="backbone.features.stem.stem";
+        x=block(x,p+"1",2);
+        auto b=block(block(x,p+"2a"),p+"2b");
+        // Forward 2x2 max only reads this pixel and its unmodified right/lower neighbors.
+        for(int y=0;y<x.n;y++)for(int j=0;j<x.n;j++){
+            float* dst=x.a.data()+(y*x.n+j)*32;
+            if(y+1<x.n && j+1<x.n){
+                auto down=x.at(y+1,j);
+                for(int c=0;c<32;c++)
+                    dst[c]=std::max(std::max(dst[c],down[c]),std::max(dst[c+32],down[c+32]));
+            }else{
+                for(int c=0;c<32;c++)
+                    dst[c]=std::max({dst[c],x.get(y+1,j,c),x.get(y,j+1,c),x.get(y+1,j+1,c)});
+            }
+        }
+        std::vector<const T*> sources{&x,&b};
+        auto reduced=conv(x,p+"3.conv",2,nullptr,&sources);
+        x=T(0,0);
+        b=T(0,0);
+        return block(bn(std::move(reduced),p+"3.bn"),p+"4");
+    }
+    T stage(T x,int s)const{
+        S n="stages_"+std::to_string(s),p="backbone.features."+n;
+        if(s)x=block(x,p+".downsample",2,false);
+        for(int b=0;b<(s==2?3:1);b++){
+            S q=p+".blocks."+std::to_string(b);
+            // Retain each layer once. Gather the concatenated channels only for
+            // the current microkernel instead of allocating a full NHWC copy.
+            std::vector<T> layers;
+            layers.reserve(6);
+            std::vector<const T*> sources{&x};
+            for(int l=0;l<6;l++){
+                S key=q+".layers."+std::to_string(l);
+                auto& src=*sources.back();
+                layers.push_back(s==2?block(block(src,key+".conv1",1,false),key+".conv2"):block(src,key));
+                sources.push_back(&layers.back());
+            }
+            auto reduced=conv(x,q+".aggregation.0.conv",1,nullptr,&sources);
+            layers.clear();
+            if(!b)x=T(0,0);
+            reduced=bn(std::move(reduced),q+".aggregation.0.bn");
+            auto y=block(reduced,q+".aggregation.1");
+            if(b)add(y,x);
+            x=std::move(y);
+        }
+        if(s){
+            S a="backbone.dcn_adapters."+n+".";
+            auto y=bn(conv(x,a+"reduce"),a+"bn1");
+            auto d=bias(y,a+"dcn.conv_offset");
+            y=bn(conv(y,a+"dcn",1,&d),a+"bn2");
+            add(x,bn(conv(y,a+"expand"),a+"bn3",false));
+        }
+        return x;
+    }
+    // Fixed by det_schema: 100x100x256 -> bilinear 4x -> 3x3, 32 outputs.
+    T stream_head(const T& x)const{
+        constexpr int side=400,channels=256,oc=32,k=9*channels;
+        constexpr int pitch=(side+2)*channels;
+        const S name="bbox_head.cls_convs.0.conv";
+        auto weights=get(name+".weight"),biases=get(name+".bias");
+        if(x.n!=100 || x.c!=channels || weights.size()!=oc*k || biases.size()!=oc)
+            throw std::logic_error("unexpected DET head shape");
+        V packed(oc*k);
+        for(int o=0;o<oc;o++)for(int i=0;i<k;i++)
+            packed[o/8*8*k+i*8+o%8]=weights[(o*channels+i%channels)*9+i/channels];
+        T out(side,oc);
+        ranges(side,[&](int begin,int end){
+            // Per-worker halo and three rotating rows, including zero side borders.
+            V ring(3*pitch),patch(4*k);
+            auto fill=[&](int y,float* row){
+                if(y<0 || y>=side){
+                    std::fill_n(row,pitch,0.f);
+                    return;
+                }
+                float sy=std::clamp(y*.25f-.375f,0.f,99.f);
+                int iy=int(sy),y1=std::min(iy+1,99);
+                float v=sy-iy;
+                for(int j=0;j<side;j++){
+                    float sx=std::clamp(j*.25f-.375f,0.f,99.f);
+                    int ix=int(sx),x1=std::min(ix+1,99);
+                    float u=sx-ix;
+                    auto a=x.at(iy,ix),b=x.at(iy,x1),c=x.at(y1,ix),d=x.at(y1,x1);
+                    float* dst=row+(j+1)*channels;
+                    for(int i=0;i<channels;i++)
+                        dst[i]=(1-v)*((1-u)*a[i]+u*b[i])+v*((1-u)*c[i]+u*d[i]);
+                }
+            };
+            float* rows[]={ring.data(),ring.data()+pitch,ring.data()+2*pitch};
+            fill(begin-1,rows[0]);
+            fill(begin,rows[1]);
+            for(int y=begin;y<end;y++){
+                fill(y+1,rows[2]);
+                auto dst=out.a.data()+y*side*oc;
+                int j=0;
+#if defined(_M_X64) || defined(__x86_64__)
+                static const bool wide=rec::has_avx2();
+                if(wide)for(;j+6<=side;j+=6){
+                    const float* inputs[]={rows[0]+j*channels,rows[1]+j*channels,rows[2]+j*channels};
+                    rec::avx_head6(inputs,packed.data(),dst+j*oc);
+                }
+#endif
+                for(;j<side;j+=4){
+                    for(int r=0;r<4;r++)for(int t=0;t<3;t++)
+                        std::copy_n(rows[t]+(j+r)*channels,3*channels,patch.data()+r*k+t*3*channels);
+                    rec::dot4(patch.data(),packed.data(),dst+j*oc,k,oc);
+                }
+                for(int i=0;i<side*oc;i++)dst[i]=std::max(dst[i]+biases[i%oc],0.f);
+                std::rotate(rows,rows+1,rows+3);
+            }
+        });
+        return out;
+    }
+    T forward(T x)const{
+        x=stem(std::move(x));
+        for(int s=0;s<3;s++)x=stage(std::move(x),s);
+        x=bias(bias(x,"neck.lateral_convs.0.conv"),"neck.fpn_convs.0.conv");
+        auto head=stream_head(x);
+        return bias(head,"bbox_head.cls_convs.1.conv",true);
+    }
+};
+struct Box {
+    float x=1e20f,y=1e20f,r=-1e20f,b=-1e20f;
+    Region region{};
+    float area() const{return (r-x)*(b-y);}
+    bool overlaps(const Box& o)const{
+        float inter=std::max(0.f,std::min(r,o.r)-std::max(x,o.x))*std::max(0.f,std::min(b,o.b)-std::max(y,o.y));
+        return inter>.5f*(area()+o.area()-inter);
+    }
+};
+}
+std::vector<Region> Detector::detect(const rec::Crop& img)const{
+    rec::plan({img});
+    if(img.h<2||img.w<2)return {};
+    double scale=1600./std::max(img.h,img.w);
+    int h=std::max(1,int(std::nearbyint(scale*img.h))),w=std::max(1,int(std::nearbyint(scale*img.w)));
+    T a(0,0),b(0,0),coeff(0,0);
+#ifdef LWOCR_ENABLE_VULKAN
+    if(graph){
+        auto maps=graph->detect(prepare(img,h,w).a);
+        a.a=std::move(maps[0]);
+        b.a=std::move(maps[1]);
+        coeff.a=std::move(maps[2]);
+    }else
+#endif
+    {
+        Net net{weights,workers};
+        auto t=net.forward(prepare(img,h,w));
+        a=net.bias(t,"bbox_head.out_conv_cls_dense");
+        b=net.bias(t,"bbox_head.out_conv_cls_sparse");
+        coeff=net.bias(t,"bbox_head.out_conv_reg_sparse");
+    }
+    auto basis=weights.require("basis").copy_f32();
+    std::vector<std::pair<float,int>> candidates;
+    for(int y=0;y*4<h;y++)for(int x=0;x*4<w;x++){
+        int i=y*400+x;
+        float score=sigmoid(a.a[i])*sigmoid(b.a[i]);
+        if(score>.2f)candidates.emplace_back(score,i);
+    }
+    std::stable_sort(candidates.begin(),candidates.end(),[](auto u,auto v){return u.first>v.first;});
+    if(candidates.size()>2000)candidates.resize(2000);
+    std::vector<Box> kept;
+    std::vector<Region> result;
+    for(auto [score,i]:candidates){
+        Box box;
+        auto& z=box.region;
+        z.score=score;
+        for(int j=0;j<14;j++){
+            float x=0,y=0;
+            for(int k=0;k<14;k++){
+                x+=coeff.a[i*14+k]*basis[k*28+2*j];
+                y+=coeff.a[i*14+k]*basis[k*28+2*j+1];
+            }
+            if(!std::isfinite(x)||!std::isfinite(y))throw std::runtime_error("invalid polygon");
+            x=(x+i%400)*4;y=(y+i/400)*4;
+            box.x=std::min(box.x,x);box.y=std::min(box.y,y);
+            box.r=std::max(box.r,x);box.b=std::max(box.b,y);
+            z.polygon[j]={std::clamp(x,0.f,float(w-1))/(float(w)/img.w),std::clamp(y,0.f,float(h-1))/(float(h)/img.h)};
+        }
+        if(std::any_of(kept.begin(),kept.end(),[&](const Box& k){return k.overlaps(box);}))continue;
+        kept.push_back(box);
+        if(box.r-box.x>=4&&box.b-box.y>=4&&corners(z,img.w,img.h))result.push_back(z);
+    }
+    std::stable_sort(result.begin(),result.end(),[](const Region& a,const Region& b){
+        return std::tie(a.quad[0].y,a.quad[0].x)<std::tie(b.quad[0].y,b.quad[0].x);
+    });
+    return result;
+}
+}

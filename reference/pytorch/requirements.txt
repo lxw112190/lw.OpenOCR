@@ -1,0 +1,7 @@
+# Upstream model card at 8737eab, line 54. Development only.
+torch==2.14.0
+transformers==5.22.2
+safetensors==0.8.0
+numpy==2.2.6
+pillow==12.3.0
+opencv-python-headless==5.0.0.93

@@ -1,0 +1,23 @@
+#version 450
+layout(binding=0,std430) buffer Heap {vec4 a[];};
+layout(push_constant) uniform Params {uint p[32];};
+layout(local_size_x=128) in;
+void main(){
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128;
+    if(i>=p[3])return;
+    uint c=p[6]/4,ch=i%c,r=i/c,k=p[8];
+    uint y=(r/p[7])*p[9],x=(r%p[7])*p[9];
+    vec4 v=vec4(0);
+    for(uint dy=0;dy<k;dy++){
+        uint iy=y+dy-k/2;
+        if(iy>=p[4])continue;
+        uint src=p[1]/4+iy*p[5]*c+ch;
+        uint tap=p[10]/4+dy*k*c+ch;
+        for(uint dx=0;dx<k;dx++){
+            uint ix=x+dx-k/2;
+            if(ix<p[5])v+=a[src+ix*c]*a[tap+dx*c];
+        }
+    }
+    if(p[11]!=0)v+=a[p[11]/4+ch];
+    a[p[2]/4+i]=v;
+}

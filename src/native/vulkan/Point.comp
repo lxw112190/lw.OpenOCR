@@ -1,0 +1,41 @@
+#version 450
+#include "common.glsl"
+layout(local_size_x=128) in;
+// erf approximation (Abramowitz & Stegun 7.1.26), not tanh GELU.
+float gelu(float v){
+    float x=v*0.7071067811865475,t=1/(1+0.3275911*abs(x));
+    float f=((((1.061405429*t-1.453152027)*t+1.421413741)*t-0.284496736)*t+0.254829592)*t;
+    return 0.5*v*(1+sign(x)*(1-f*exp(-x*x)));
+}
+void main(){
+    uint i=index1D(),op=p[0],src=p[1],dst=p[2],c=p[4];
+    if(i>=p[3])return;
+    uint j=i%c;
+    if(op==7){ // 2D encoder RoPE or 1D decoder RoPE
+        uint token=i/c, lane=i%16;
+        float coord=p[5]!=0?float(lane<8?token/p[5]:token%p[5]):float(p[6]);
+        float angle=coord*pow(10000.0,p[5]!=0?-float(lane%8)/8:-float(lane)/16);
+        uint off=src+token*3*c+2*j;
+        float u=a[off],v=a[off+1],co=cos(angle),si=sin(angle);
+        a[off]=u*co-v*si;
+        a[off+1]=u*si+v*co;
+        return;
+    }
+    float x=a[src+i];
+    if(op==1)x+=a[p[5]+i];
+    if(op==2)x=gelu(x);
+    if(op==3)x=x*clamp(x+3,0,6)/6;
+    if(op==4)x=x/(1+exp(-x))*a[p[5]+i];
+    if(op==5){
+        x=(x-a[p[5]+j])*a[p[6]+j]+a[p[7]+j];
+        if(p[8]==1)x=max(x,0);
+        if(p[8]==2)x=gelu(x);
+    }
+    if(op==6)x=max(x,0);
+    if(op==8){
+        for(uint r=1;r<p[5];r++)x+=a[src+i+r*p[3]];
+        x/=float(p[5]);
+    }
+    if(op==9){a[dst+(i/c)*p[5]+p[6]+j]=x;return;}
+    a[dst+i]=x;
+}

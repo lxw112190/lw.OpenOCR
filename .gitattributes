@@ -1,0 +1,8 @@
+* text=auto
+# Preserve the upstream SHA-256 hashes on all platforms.
+models/OpenOCRv2/** -text
+models/OpenOCRv2/*/model.safetensors filter=lfs diff=lfs merge=lfs -text
+*.ppm binary
+*.png binary
+*.jpg binary
+third_party/nlohmann/json.hpp -text

@@ -1,0 +1,274 @@
+#include "tile.h"
+#include "encoder.h"
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+namespace lw::rec {
+Encoder::Encoder(const Weights& weights,bool use_tiles):tiled(use_tiles) {
+    auto info=weights.inventory();
+    for(const auto& [key,t]:info.at("tensors").items()) {
+        if(key.find("model.encoder.pope.")==0) continue;
+        auto view=weights.require(key);
+        auto values=view.copy_f32();
+        if(tiled && key!="model.decoder.embedding.weight" && (view.shape.size()==2 || key.find(".downsample.conv.weight")!=std::string::npos)){
+            int out=int(view.shape[0]),in=int(values.size()/out);
+            int padded=(out+7)&~7;
+            Vec packed(padded*in);
+            for(int o=0;o<out;o++)for(int i=0;i<in;i++)
+                packed[o/8*8*in+i*8+o%8]=values[o*in+i];
+            values.swap(packed);
+        }
+        if(tiled && has_avx2() && key.find(".dwconv.weight")!=std::string::npos
+           && view.shape.size()==4 && view.shape[0]%32==0 && values.size()==49*view.shape[0]){
+            size_t c=values.size()/49;
+            Vec taps(values.size());
+            for(size_t k=0;k<c;k++)for(size_t i=0;i<49;i++)taps[i*c+k]=values[k*49+i];
+            values.swap(taps);
+        }
+        params.emplace(key,std::move(values));
+    }
+}
+
+// Each token is contiguous. Accumulate each output in input-channel order.
+Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bias) const {
+    const auto& weights=param(name+".weight");
+    const auto* b=bias ? param(name+".bias").data() : nullptr;
+    if(tiled)return project(x,name,in,out,b);
+    if(x.size()%in || weights.size()!=size_t(in)*out) throw std::logic_error("linear dimensions");
+    int rows=int(x.size()/in);
+    Vec y(size_t(rows)*out);
+    for(int o=0;o<out;++o) {
+        const float* a=weights.data()+o*in;
+        for(int i=0;i<rows;++i) {
+            const float* p=x.data()+i*in;
+            float sum=0;
+            for(int k=0;k<in;++k) sum+=p[k]*a[k];
+            y[i*out+o]=sum+(b?b[o]:0.f);
+        }
+    }
+    return y;
+}
+
+Vec Encoder::project(const Vec& x,const std::string& name,int in,int out,const float* b) const {
+    const auto& weights=param(name+".weight");
+    int n=(out+7)&~7;
+    if(x.size()%(4*in) || weights.size()!=size_t(in)*n)throw std::logic_error("tile dimensions "+name);
+    size_t rows=x.size()/in;
+    Vec y(rows*out);
+    thread_local Vec tail;
+    if(n!=out)tail.resize(8*n);
+    for(size_t i=0;i<rows;){
+        int block=4;
+        float* dst=n==out?y.data()+i*out:tail.data();
+#if defined(_M_X64) || defined(__x86_64__)
+        static const bool fast=has_avx2();
+        if(fast && n%16==0 && i<rows/12*12){
+            block=6;
+            avx_sixteen(x.data()+i*in,weights.data(),dst,in,n);
+        }else if(fast && rows-i>=8){
+            block=8;
+            avx_rows(x.data()+i*in,weights.data(),dst,in,n,8);
+        }else
+#endif
+        dot4(x.data()+i*in,weights.data(),dst,in,n);
+        if(b || n!=out)for(int r=0;r<block;r++)for(int j=0;j<out;j++)
+            y[(i+r)*out+j]=dst[r*n+j]+(b?b[j]:0.f);
+        i+=block;
+    }
+    return y;
+}
+
+void Encoder::norm(Vec& x,const std::string& name,int c,bool center) const {
+    const auto& scale=param(name+".weight");
+    const float* bias=center?param(name+".bias").data():nullptr;
+    for(size_t i=0;i<x.size();i+=c) {
+        float* p=x.data()+i;
+        double mean=center?std::accumulate(p,p+c,0.0)/c:0;
+        double sq=0;
+        for(int j=0;j<c;++j) sq+=(p[j]-mean)*(p[j]-mean);
+        float inv=1.f/std::sqrt(float(sq/c)+1e-6f);
+        for(int j=0;j<c;++j) p[j]=(p[j]-float(mean))*inv*scale[j]+(bias?bias[j]:0.f);
+    }
+}
+
+static void residual(Vec& x,const Vec& y) {
+    for(size_t i=0;i<x.size();++i) x[i]+=y[i];
+}
+
+void Encoder::local(Vec& x,const std::string& name,int h,int w,int c) const {
+    const auto& a=param(name+".dwconv.weight");
+    const auto& b=param(name+".dwconv.bias");
+    Vec z(x.size());
+#if defined(_M_X64) || defined(__x86_64__)
+    if(tiled && has_avx2() && c%32==0)
+        avx_local(x.data(),a.data(),b.data(),z.data(),h,w,c);
+    else
+#endif
+    for(int y=0;y<h;++y) for(int j=0;j<w;++j) for(int k=0;k<c;++k) {
+        float sum=0;
+        for(int dy=std::max(-3,-y);dy<=std::min(3,h-y-1);++dy)
+            for(int dx=std::max(-3,-j);dx<=std::min(3,w-j-1);++dx)
+                sum+=x[((y+dy)*w+j+dx)*c+k]*a[k*49+(dy+3)*7+dx+3];
+        z[(y*w+j)*c+k]=sum+b[k];
+    }
+    norm(z,name+".norm",c,true);
+    z=linear(z,name+".pw1",c,c*4);
+    for(float& v:z) v=0.5f*v*(1.f+std::erf(v*0.7071067811865475f));
+    residual(x,linear(z,name+".pw2",c*4,c));
+}
+
+Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int stride) const {
+    const auto& a=param(name+".conv.weight");
+    const auto& b=param(name+".conv.bias");
+    int oc=c+128;
+    Vec z((h/stride)*w*oc);
+    // Gather the 3x3 neighborhood in OIHW order for contiguous dot products.
+    Vec patch((tiled?4:1)*c*9);
+    for(int y=0;y<h;y+=stride) for(int j=0;j<w;++j) {
+        int row=y/stride*w+j;
+        int slot=tiled?row%4:0;
+        for(int k=0;k<c;++k) for(int t=0;t<9;++t) {
+            int r=y+t/3-1, col=j+t%3-1;
+            patch[slot*c*9+k*9+t]=(r<0||r>=h||col<0||col>=w)?0:x[(r*w+col)*c+k];
+        }
+        if(tiled){
+            if(slot==3){
+                auto dst=z.data()+(row-3)*oc;
+                dot4(patch.data(),a.data(),dst,c*9,oc);
+                for(int i=0;i<4*oc;i++)dst[i]+=b[i%oc];
+            }
+            continue;
+        }
+        for(int o=0;o<oc;++o) {
+            float sum=0;
+            for(int k=0;k<c*9;++k) sum+=patch[k]*a[o*c*9+k];
+            z[(y/stride*w+j)*oc+o]=sum+b[o];
+        }
+    }
+    norm(z,name+".norm",oc);
+    return z;
+}
+
+// One probability row at a time, no N by N workspace.
+void Encoder::global(Vec& x,const std::string& name,int h,int w,int c) const {
+    int n=h*w;
+    Vec z=x;
+    norm(z,name+".norm1",c);
+    auto qkv=linear(z,name+".qkv",c,3*c);
+    for(int i=0;i<n;++i) for(int pair=0;pair<16;++pair) {
+        float angle=float(pair<8?i/w:i%w)/std::pow(10000.f,float(pair%8)/8);
+        float cs=std::cos(angle),sn=std::sin(angle);
+        for(int j=0;j<2*c;j+=32) {
+            float* p=qkv.data()+i*3*c+j+pair*2;
+            float u=p[0],v=p[1];
+            p[0]=u*cs-v*sn;
+            p[1]=u*sn+v*cs;
+        }
+    }
+#if defined(_M_X64) || defined(__x86_64__)
+    if(tiled && has_avx2() && n%8==0){
+        // Pack a single head, then reuse it across all query blocks.
+        thread_local Vec scratch;
+        scratch.resize(72*n);
+        float* keys=scratch.data();
+        float* values=keys+32*n;
+        float* dots=values+32*n;
+        float queries[8*32];
+        for(int head=0;head<c;head+=32){
+            for(int j=0;j<n;j++){
+                auto k=qkv.data()+j*3*c+c+head;
+                for(int d=0;d<32;d++)keys[j/8*256+d*8+j%8]=k[d];
+                std::copy_n(k+c,32,values+j*32);
+            }
+            for(int i=0;i<n;i+=8){
+                for(int r=0;r<8;r++)
+                    std::copy_n(qkv.data()+(i+r)*3*c+head,32,queries+r*32);
+                avx_rows(queries,keys,dots,32,n,8);
+                for(int r=0;r<8;r++){
+                    float* row=dots+r*n;
+                    for(int j=0;j<n;j++)row[j]/=std::sqrt(32.f);
+                    float peak=*std::max_element(row,row+n);
+                    double total=0;
+                    for(int j=0;j<n;j++)total+=(row[j]=std::exp(row[j]-peak));
+                    for(int j=0;j<n;j++)row[j]=float(row[j]/total);
+                    avx_values(row,values,z.data()+(i+r)*c+head,n);
+                }
+            }
+        }
+    }else
+#endif
+    {
+    Vec scores(n);
+    for(int i=0;i<n;++i) for(int head=0;head<c;head+=32) {
+        auto q=qkv.data()+i*3*c+head;
+        for(int j=0;j<n;++j) {
+            auto k=qkv.data()+j*3*c+c+head;
+            float dot=0;
+            for(int d=0;d<32;++d) dot+=q[d]*k[d];
+            scores[j]=dot/std::sqrt(32.f);
+        }
+        float peak=*std::max_element(scores.begin(),scores.end());
+        double total=0;
+        for(float& v:scores) total+=(v=std::exp(v-peak));
+        float* dst=z.data()+i*c+head;
+        std::fill_n(dst,32,0.f);
+        for(int j=0;j<n;++j) {
+            auto v=qkv.data()+j*3*c+2*c+head;
+            float prob=float(scores[j]/total);
+            for(int d=0;d<32;++d) dst[d]+=prob*v[d];
+        }
+    }
+    }
+    residual(x,linear(z,name+".proj",c,c));
+    z=x;
+    norm(z,name+".norm2",c);
+    int hidden=c==256?640:1024;
+    auto gate=linear(z,name+".mlp.w1",c,hidden,false);
+    auto value=linear(z,name+".mlp.w3",c,hidden,false);
+    for(size_t i=0;i<gate.size();++i)
+        gate[i]=gate[i]/(1.f+std::exp(-gate[i]))*value[i];
+    residual(x,linear(gate,name+".mlp.w2",hidden,c,false));
+}
+
+Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono::steady_clock::time_point* head_start,bool visual) const {
+    if(h<2||h>16||h%2||w<1||w>160||input.size()!=size_t(h*w*128))
+        throw std::invalid_argument("invalid stem shape");
+    int c=128;
+    Vec x(input.size());
+    for(int i=0;i<h*w;++i) for(int j=0;j<c;++j) x[i*c+j]=input[j*h*w+i];
+    auto dump=[&](const std::string& key) {
+        if(!trace) return;
+        Vec nchw(x.size());
+        for(int i=0;i<h*w;++i) for(int j=0;j<c;++j) nchw[j*h*w+i]=x[i*c+j];
+        trace(key,nchw);
+    };
+    for(int s=0;s<3;++s) {
+        auto stage="encoder.stages."+std::to_string(s);
+        for(int b=0;b<6;++b) {
+            auto block=stage+".blocks."+std::to_string(b);
+            if(s==0 || (s==1 && b<2)) local(x,block,h,w,c);
+            else global(x,block,h,w,c);
+            if(s==0 && b==0) dump("local");
+            if(s==1 && b==2) dump("attention");
+        }
+        if(s<2) {
+            x=down(x,stage+".downsample",h,w,c,s+1);
+            h/=s+1;
+            c+=128;
+        }
+        dump("stage"+std::to_string(s));
+    }
+    if(head_start) *head_start=std::chrono::steady_clock::now();
+    if(visual)return x;
+    Vec pooled(w*c);
+    for(int i=0;i<w*c;++i) {
+        for(int j=0;j<h;++j) pooled[i]+=x[j*w*c+i];
+        pooled[i]/=h;
+    }
+    auto head=linear(pooled,"encoder.last_stage_layer.last_conv",384,256,false);
+    for(auto& v:head) v=v*std::clamp(v+3.f,0.f,6.f)/6.f;
+    if(trace) trace("head",head);
+    return linear(head,"decoder.fc",256,19685);
+}
+}

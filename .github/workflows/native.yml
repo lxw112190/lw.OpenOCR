@@ -1,0 +1,71 @@
+name: Native ABI and Windows Studio
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+        config: [Debug, Release]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/models/
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+      - run: cmake --build build --config ${{ matrix.config }} --parallel
+      - run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --no-tests=error
+      - run: echo "Model parity skipped (ABI smoke only)"
+  desktop:
+    name: Windows x64 Studio with models
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify bundled OpenOCRv2 files
+        run: python tools/model/verify.py --runtime-only --full --ar
+      - name: Prepare desktop fixture for manual validation
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python -m pip install pillow
+          if ($LASTEXITCODE) { exit 1 }
+          python -c "from PIL import Image; from pathlib import Path; Path('build').mkdir(exist_ok=True); Image.open('tests/fixtures/line.ppm').save('build/line.png')"
+      - run: cmake -S . -B build/win-x64 -A x64
+      - run: cmake --build build/win-x64 --config Release --parallel
+      - run: ctest --test-dir build/win-x64 -C Release --output-on-failure --no-tests=error
+      - run: dotnet build src/dotnet/lw.OpenOCR.sln -c Release
+      - run: dotnet run --project tests/dotnet/InteropSmoke -c Release -- --abi-only
+      - run: dotnet build tests/dotnet/Measure -c Release
+      - name: Run CTC and AR through the .NET SDK
+        run: dotnet run --project tests/dotnet/InteropSmoke -c Release -- models/OpenOCRv2 tests/fixtures/line.ppm --ar
+      - name: Package and verify the offline Studio folder
+        shell: pwsh
+        run: |
+          $options = @{ Model = 'models/OpenOCRv2'; IncludeModels = $true }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $options.TestImage = 'build/line.png' }
+          ./tools/package.ps1 @options
+          $bundle = @(Get-ChildItem artifacts -Directory -Filter '*-evaluation')
+          if ($bundle.Count -ne 1) { throw 'Expected one Studio package' }
+          $dir = $bundle[0].FullName
+          & "$dir/verify-offline.ps1" -Model "$dir/app/models/OpenOCRv2" -Full -Ar -LinePpm tests/fixtures/line.ppm -ExpectedText '纯臻营养护发素'
+          & "$dir/sdk/lw_openocr_cli.exe" full-ar --model "$dir/app/models/OpenOCRv2" --image tests/fixtures/line.ppm
+          if ($LASTEXITCODE) { exit 1 }
+          "STUDIO_DIR=$dir" >> $env:GITHUB_ENV
+      # Let Actions zip the folder once, without a nested ZIP.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lw.OpenOCR-Windows-x64-CPU-with-models
+          path: ${{ env.STUDIO_DIR }}/
+          if-no-files-found: error
+          compression-level: 1

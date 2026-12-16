@@ -1,0 +1,27 @@
+#pragma once
+#include "decode.h"
+#include <array>
+namespace lw::det {
+using P=lwocr_point;
+using Quad=std::array<P,4>;
+struct Region { std::array<P,14> polygon; Quad quad; float score; };
+struct Detector {
+    Weights weights;
+    int workers;
+    gpu::Graph* graph=nullptr;
+    explicit Detector(const Path& dir,int threads=1);
+    std::vector<Region> detect(const rec::Crop&) const;
+};
+struct Patch {
+    int w,h;
+    std::vector<uint8_t> pixels;
+    rec::Crop view() const {return {pixels.data(),pixels.size(),size_t(w)*3,h,w,rec::Format::RGB};}
+};
+Patch crop(const rec::Crop&,const Quad&);
+bool corners(Region&,int w,int h);
+inline int channel(const rec::Crop& a,int x,int y,int c) {
+    auto p=a.data+y*a.stride;
+    if(a.format==rec::Format::Gray) return p[x];
+    return p[x*3+(a.format==rec::Format::BGR?2-c:c)];
+}
+}

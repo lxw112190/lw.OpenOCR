@@ -1,0 +1,61 @@
+#version 450
+// 32 queries x 32 keys (or values). QKV are interleaved per token.
+// Grid width is always divisible by four, including the 40x112 input.
+layout(binding=0,std430) buffer Heap {vec4 a[];};
+layout(push_constant) uniform Params {uint p[32];};
+layout(local_size_x=8,local_size_y=8) in;
+shared vec4 left[32][9],right[32][9];
+void main(){
+    uint n=p[3],c=p[4]/4,rows=p[5],groups=(rows+31)/32;
+    uint head=gl_WorkGroupID.y/groups,first=gl_WorkGroupID.y%groups*32;
+    uint col=gl_WorkGroupID.x*32,start=p[6]+first;
+    uint x=gl_LocalInvocationID.x,y=gl_LocalInvocationID.y;
+    uint buf=p[1]/4+(head*rows+first)*(n/4);
+    uint q=p[0]/4+head*8;
+    vec4 sums[4];
+    for(uint j=0;j<4;j++)sums[j]=vec4(0);
+    if(p[7]==0){
+        for(uint j=0;j<4;j++){
+            uint r=y+8*j;
+            left[r][x]=first+r<rows?a[q+(start+r)*3*c+x]:vec4(0);
+            right[r][x]=col+r<n?a[q+(col+r)*3*c+c+x]:vec4(0);
+        }
+        barrier();
+        for(uint d=0;d<8;d++){
+            vec4 keys[4];
+            for(uint k=0;k<4;k++)keys[k]=right[4*x+k][d];
+            for(uint j=0;j<4;j++){
+                vec4 v=left[y+8*j][d];
+                for(uint k=0;k<4;k++)sums[j][k]+=dot(v,keys[k]);
+            }
+        }
+        if(col+x*4<n)for(uint j=0;j<4;j++){
+            uint r=y+8*j;
+            if(first+r<rows)a[buf+r*(n/4)+col/4+x]=sums[j]*0.1767766953;
+        }
+    }else{
+        for(uint k=0;k<n;k+=32){
+            for(uint j=0;j<4;j++){
+                uint r=y+8*j;
+                left[r][x]=first+r<rows && k+4*x<n?a[buf+r*(n/4)+k/4+x]:vec4(0);
+                right[r][x]=k+r<n?a[q+(k+r)*3*c+2*c+x]:vec4(0);
+            }
+            barrier();
+            for(uint d=0;d<8;d++){
+                vec4 v0=right[4*d][x],v1=right[4*d+1][x],v2=right[4*d+2][x],v3=right[4*d+3][x];
+                for(uint j=0;j<4;j++){
+                    vec4 v=left[y+8*j][d];
+                    sums[j]+=v.x*v0;
+                    sums[j]+=v.y*v1;
+                    sums[j]+=v.z*v2;
+                    sums[j]+=v.w*v3;
+                }
+            }
+            barrier();
+        }
+        for(uint j=0;j<4;j++){
+            uint r=y+8*j;
+            if(first+r<rows)a[p[2]/4+(start+r)*c+head*8+x]=sums[j];
+        }
+    }
+}

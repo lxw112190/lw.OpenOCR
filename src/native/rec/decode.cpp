@@ -1,0 +1,165 @@
+#include <atomic>
+#include <future>
+#include <chrono>
+#include "decode.h"
+#ifdef LWOCR_ENABLE_VULKAN
+#include "graph.h"
+#endif
+#include <algorithm>
+#include <cmath>
+#include "unicode.inc"
+
+namespace lw::rec {
+namespace {
+using Tokens = std::vector<size_t>;
+
+// The pinned alphabet has exactly one Unicode scalar per nonblank entry.
+uint32_t codepoint(const std::string& s) {
+    if(s.empty() || s.size()>4) throw std::invalid_argument("not a character");
+    uint32_t cp=uint8_t(s[0]) & (s.size()==1 ? 127 : (127u>>s.size()));
+    for(size_t j=1;j<s.size();++j) cp=(cp<<6)|(s[j]&63);
+    return cp;
+}
+template<size_t N> bool member(uint32_t cp,const uint32_t (&edges)[N]) {
+    return (std::upper_bound(edges,edges+N,cp)-edges)%2!=0;
+}
+
+std::string clean(Tokens ids,const std::vector<std::string>& chars,float score) {
+    size_t n=ids.size(), longest=0, unit=0;
+    for(size_t p=1;p<=3 && p*4<=n;++p) {
+        size_t len=p;
+        while(len+p<=n && std::equal(ids.end()-len-p,ids.end()-len,ids.end()-p)) len+=p;
+        if(len>=4*p && len>=8 && len*5>=n*3 && len>longest) {
+            longest=len;
+            unit=p;
+        }
+    }
+    ids.resize(n-longest+unit);
+    size_t first=ids.size(),last=0;
+    bool alnum=false;
+    std::string text;
+    for(size_t i=0;i<ids.size();++i) {
+        auto& token=chars[ids[i]];
+        auto cp=codepoint(token);
+        if(!member(cp,whitespace)) {
+            first=std::min(first,i);
+            last=i+1;
+        }
+        alnum|=member(cp,alphanumeric);
+        text+=token;
+    }
+    if(!last || (longest && last-first<2) || (score<0.5f && !alnum)) return {};
+    return text;
+}
+}
+
+Result decode(const Vec& logits,const std::vector<std::string>& chars) {
+    size_t k=chars.size();
+    if(!k || logits.size()%k) throw std::invalid_argument("invalid CTC dimensions");
+    size_t prev=0;
+    Tokens ids;
+    double sum=0;
+    for(size_t i=0;i<logits.size();i+=k) {
+        const float* row=logits.data()+i;
+        size_t best=0;
+        for(size_t j=0;j<k;++j) {
+            if(!std::isfinite(row[j])) throw std::runtime_error("nonfinite logits");
+            if(row[j]>row[best]) best=j;
+        }
+        if(best && best!=prev) {
+            double denominator=0;
+            for(size_t j=0;j<k;++j) denominator+=std::exp(row[j]-row[best]);
+            sum+=1.0/denominator;
+            ids.push_back(best);
+        }
+        prev=best;
+    }
+    float score=ids.empty()?0.f:float(sum/ids.size());
+    return {clean(ids,chars,score),score};
+}
+
+std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch,lwocr_timing* timing) const {
+    std::vector<Result> results(images.size());
+    struct Job {size_t index;int h,w;};
+    std::vector<Job> jobs;
+    for(auto& group:plan(images,batch)) for(auto i:group.indices)
+        jobs.push_back({i,group.h,group.w});
+    if(workers>1)std::stable_sort(jobs.begin(),jobs.end(),[](auto a,auto b){return a.w*a.h>b.w*b.h;});
+    std::atomic<size_t> next{0};
+    auto worker=[&](){
+      lwocr_timing local{};
+      for(;;){
+        size_t index=next.fetch_add(1);
+        if(index>=jobs.size())break;
+        auto group=jobs[index];
+        size_t i=group.index;
+        using Clock=std::chrono::steady_clock;
+        auto t0=Clock::now();
+        auto input=preprocess(images[i]);
+        auto t1=Clock::now();
+        Clock::time_point t2;
+        Vec logits;
+        Encoder::Generation generated;
+#ifdef LWOCR_ENABLE_VULKAN
+        if(graph){
+            logits=graph->recognize(input,group.h,group.w,ar?&generated:nullptr);
+            t2=Clock::now(); // GPU timing covers encoder and head together.
+        }else
+#endif
+        {
+            auto x=stem(model.weights,input,group.h,group.w);
+            logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar);
+            if(ar)generated=encoder->generate(logits);
+        }
+        auto t3=Clock::now();
+        if(ar){
+            double sum=0;
+            size_t count=0;
+            while(count<generated.ids.size() && generated.ids[count]!=0){
+                sum+=generated.probabilities[count];
+                ++count;
+            }
+            generated.ids.resize(count);
+            float score=count?float(sum/count):0.f;
+            results[i]={clean(std::move(generated.ids),model.characters,score),score};
+        }else if(graph){
+            // GPU returns one (class, probability) per timestep. Blank separates repeats.
+            Tokens ids;
+            size_t prev=0;
+            double sum=0;
+            for(size_t j=0;j<logits.size();j+=2){
+                size_t id=size_t(logits[j]);
+                if(id && id!=prev){
+                    ids.push_back(id);
+                    sum+=logits[j+1];
+                }
+                prev=id;
+            }
+            float score=ids.empty()?0.f:float(sum/ids.size());
+            results[i]={clean(std::move(ids),model.characters,score),score};
+        }else results[i]=decode(logits,model.characters);
+        if(timing) {
+            using Ms=std::chrono::duration<double,std::milli>;
+            local.preprocess_ms+=Ms(t1-t0).count();
+            local.rec_encoder_ms+=Ms(t2-t1).count();
+            local.rec_head_ms+=Ms(t3-t2).count();
+            local.decode_ms+=Ms(Clock::now()-t3).count();
+        }
+    }
+      return local;
+    };
+    std::vector<std::future<lwocr_timing>> tasks;
+    for(size_t i=1;i<jobs.size() && i<size_t(workers);i++)
+        tasks.emplace_back(std::async(std::launch::async,worker));
+    auto merge=[&](lwocr_timing t){
+        if(!timing)return;
+        timing->preprocess_ms+=t.preprocess_ms;
+        timing->rec_encoder_ms+=t.rec_encoder_ms;
+        timing->rec_head_ms+=t.rec_head_ms;
+        timing->decode_ms+=t.decode_ms;
+    };
+    merge(worker());
+    for(auto& task:tasks)merge(task.get());
+    return results;
+}
+}

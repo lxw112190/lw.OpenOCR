@@ -1,0 +1,39 @@
+#version 450
+#include "common.glsl"
+// Stable greedy selection. Equal logits always choose the lowest class index.
+layout(local_size_x=128) in;
+shared float values[128];
+shared uint ids[128];
+void main(){
+    uint t=gl_LocalInvocationID.x,r=gl_WorkGroupID.x,n=p[2],row=p[0]+r*n;
+    float m=-3.402823e38;
+    uint best=n;
+    for(uint i=t;i<n;i+=128){
+        float x=a[row+i];
+        if(x>m){m=x;best=i;}
+    }
+    values[t]=m;
+    ids[t]=best;
+    barrier();
+    for(uint d=64;d>0;d>>=1){
+        if(t<d && (values[t+d]>values[t] || (values[t+d]==values[t] && ids[t+d]<ids[t]))){
+            values[t]=values[t+d];
+            ids[t]=ids[t+d];
+        }
+        barrier();
+    }
+    m=values[0];
+    barrier();
+    float s=0;
+    for(uint i=t;i<n;i+=128)s+=exp(a[row+i]-m);
+    values[t]=s;
+    barrier();
+    for(uint d=64;d>0;d>>=1){
+        if(t<d)values[t]+=values[t+d];
+        barrier();
+    }
+    if(t==0){
+        a[p[1]+2*r]=float(ids[0]);
+        a[p[1]+2*r+1]=1/values[0];
+    }
+}

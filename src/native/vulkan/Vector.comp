@@ -1,0 +1,18 @@
+#version 450
+#include "common.glsl"
+// Eight independent partial sums per output; the tail participates in barriers.
+layout(local_size_x=16,local_size_y=8) in;
+shared float part[8][16];
+void main(){
+    uint col=gl_GlobalInvocationID.x,x=gl_LocalInvocationID.x,y=gl_LocalInvocationID.y;
+    float s=0;
+    if(col<p[4]){
+        for(uint k=y;k<p[5];k+=8)s+=a[p[0]+k]*a[p[1]+k*p[4]+col];
+    }
+    part[y][x]=s;
+    barrier();
+    if(y==0 && col<p[4]){
+        for(int j=1;j<8;j++)s+=part[j][x];
+        a[p[2]+col]=s;
+    }
+}

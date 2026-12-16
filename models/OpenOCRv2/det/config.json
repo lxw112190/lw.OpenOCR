@@ -1,0 +1,20 @@
+{
+  "architectures": [
+    "OpenOCRv2DetModel"
+  ],
+  "model_type": "openocrv2_det",
+  "auto_map": {
+    "AutoConfig": "modeling_openocrv2_det.OpenOCRv2DetConfig",
+    "AutoModel": "modeling_openocrv2_det.OpenOCRv2DetModel"
+  },
+  "image_size": 1600,
+  "stride": 4,
+  "score_threshold": 0.2,
+  "nms_threshold": 0.5,
+  "max_candidates": 2000,
+  "num_coefficients": 14,
+  "upsample": 4,
+  "deformable": true,
+  "architecture": "hgnetv2_b4",
+  "torch_dtype": "float32"
+}

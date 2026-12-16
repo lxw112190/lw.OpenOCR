@@ -1,0 +1,58 @@
+#include "lw_openocr.h"
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#define CHECK(x) do { if(!(x)) {fprintf(stderr,"failed line %d: %s\n",__LINE__,lwocr_last_error());return 1;} } while(0)
+int main(int argc,char** argv) {
+    lwocr_config cfg;
+    lwocr_context* ctx=NULL;
+    lwocr_result* r=NULL;
+    lwocr_image img={0};
+    lwocr_item_view item={0};
+    lwocr_timing t={0};
+    unsigned char data[12]={0};
+    CHECK(sizeof(cfg)==56 && offsetof(lwocr_config,max_workspace_bytes)==48);
+    CHECK(sizeof(img)==40 && offsetof(lwocr_image,data)==24);
+    CHECK(sizeof(item)==56 && offsetof(lwocr_item_view,polygon)==40);
+    CHECK(sizeof(t)==64 && offsetof(lwocr_timing,total_ms)==56);
+    CHECK(lwocr_config_init(&cfg,1)==LWOCR_INVALID_ARGUMENT);
+    CHECK(!lwocr_config_init(&cfg,sizeof(cfg)));
+    CHECK(cfg.logical_batch==32 && cfg.micro_batch==8 && cfg.threads==1);
+    CHECK(lwocr_create(&cfg,&ctx)==LWOCR_INVALID_ARGUMENT && !ctx);
+    CHECK(lwocr_run(ctx,NULL,&r)==LWOCR_INVALID_ARGUMENT && !r);
+    lwocr_destroy(NULL);
+    lwocr_result_free(NULL);
+    cfg.model_dir_utf8="missing";
+    cfg.backend=LWOCR_VULKAN;
+    cfg.device_index=-2;
+    CHECK(lwocr_create(&cfg,&ctx)==LWOCR_UNSUPPORTED && !ctx);
+    cfg.backend=LWOCR_CPU;
+    cfg.device_index=-1;
+    CHECK(lwocr_create(&cfg,&ctx)==LWOCR_IO_ERROR && !ctx);
+    if(argc<2) return 0;
+    cfg.model_dir_utf8=argv[1];
+    for(int i=0;i<2;i++) {
+        CHECK(!lwocr_create(&cfg,&ctx));
+        lwocr_destroy(ctx);
+    }
+    CHECK(!lwocr_create(&cfg,&ctx));
+    img.struct_size=sizeof(img);
+    img.width=img.height=2;
+    img.pixel_format=LWOCR_BGR8;
+    img.stride_bytes=6;
+    img.data=data;
+    img.data_size=11;
+    CHECK(lwocr_run(ctx,&img,&r)==LWOCR_INVALID_ARGUMENT && !r);
+    img.data_size=12;
+    CHECK(!lwocr_run(ctx,&img,&r));
+    lwocr_destroy(ctx);
+    CHECK(lwocr_result_count(r)==1);
+    CHECK(lwocr_result_get(r,0,&item)==LWOCR_INVALID_ARGUMENT);
+    item.struct_size=sizeof(item);
+    CHECK(!lwocr_result_get(r,0,&item));
+    CHECK(item.flags==3 && !item.quad && !item.polygon && strlen(item.text_utf8)==item.text_bytes);
+    t.struct_size=sizeof(t);
+    CHECK(!lwocr_result_timing(r,&t) && t.total_ms>0);
+    lwocr_result_free(r);
+    return 0;
+}

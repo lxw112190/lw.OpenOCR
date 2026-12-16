@@ -1,0 +1,33 @@
+{
+  "repo": "Yesianrohn/OpenOCRv2",
+  "revision": "8737eab03a270d2707c0b8ae7ad62b21b55650c7",
+  "metadata_source": "hf-mirror.com",
+  "license": "apache-2.0",
+  "files": {
+    "README.md": {
+      "size": 11817,
+      "sha256": "68f65496c5738c37057d5f1753dd33fa94be4571b7cbda640775e7a69396e794",
+      "blob": "865dec12ab3b291c5ed4fef7092b35b8e0c722e7"
+    },
+    "modeling_openocrv2_rec_ctc.py": {
+      "size": 20808,
+      "sha256": "46f60ad2ca0813c50cedc47466bf1d3f0e5aa27b16adf9f6c90b02e98e1af542",
+      "blob": "9f9cc76d901894396299b77b01f7550a09ec8820"
+    },
+    "rec_ctc/characters.json": {
+      "size": 136755,
+      "sha256": "b768c9dcd9f1ec0294730b146a04e18618497828b776899f4c0a6b9041e6581f",
+      "blob": "7c242203c0bef9af60cd68dd4b25e52544c1d324"
+    },
+    "rec_ctc/config.json": {
+      "size": 217154,
+      "sha256": "e74fda3c8a98ff632346cd9edda1cf494147bf757d3eff0fc2b227c987a2f8a0",
+      "blob": "24bd7694c19422fa06928ea7e98a98d3e97a56f3"
+    },
+    "rec_ctc/model.safetensors": {
+      "size": 87915364,
+      "sha256": "6fc673c155236dcd019e93569ad42a09eebca6f657296afd8d4e61f5a925d2aa",
+      "blob": "785bdb4680642b1a2a45a1878f3f07352d3bf816"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "repo": "Yesianrohn/OpenOCRv2",
+  "revision": "8737eab03a270d2707c0b8ae7ad62b21b55650c7",
+  "metadata_source": "hf-mirror.com",
+  "license": "apache-2.0",
+  "files": {
+    "det/config.json": {
+      "sha256": "2691298a325b947501ed7604385fa57e25797dde5db4ac1e72ef64e2391d24c3",
+      "size": 468,
+      "blob": "5afada2a94c3d6514d631267d8164d5bfc0c4f69"
+    },
+    "det/model.safetensors": {
+      "sha256": "80583f18760ebf1d4280a7889afd8c30198709b2bc445dc58504cf95f972b782",
+      "size": 37639184,
+      "blob": "36fa3dc0806d10fc3470106fad99248adc774153"
+    },
+    "modeling_openocrv2_det.py": {
+      "sha256": "b870e501aa577db81ba6ad8c2849f37a567952318195c38633e94bef8a34a4d6",
+      "size": 46929,
+      "blob": "bd809878875144a500160328efef71e6a1364cef"
+    }
+  }
+}

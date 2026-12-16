@@ -1,0 +1,40 @@
+#version 450
+#include "common.glsl"
+layout(local_size_x=128) in;
+float pixel(int y,int x,uint c){
+    uint n=p[5];
+    if(x<0 || y<0 || x>=int(n) || y>=int(p[4]))return 0;
+    return a[p[1]+(uint(y)*n+uint(x))*p[6]+c];
+}
+float bilinear(float y,float x,uint c){
+    int i=int(floor(y)),j=int(floor(x));
+    return mix(mix(pixel(i,j,c),pixel(i,j+1,c),fract(x)),
+               mix(pixel(i+1,j,c),pixel(i+1,j+1,c),fract(x)),fract(y));
+}
+void main(){
+    uint i=index1D();
+    if(i>=p[3])return;
+    uint ch=i%p[6],r=i/p[6],side=p[7];
+    int y=int(r/side),x=int(r%side);
+    float z=0;
+    if(p[0]==1){
+        int k=int(p[8]);
+        for(int t=0;t<k*k;t++)
+            z+=pixel(y*int(p[9])+t/k-k/2,x*int(p[9])+t%k-k/2,ch)*a[p[10]+uint(t)*p[6]+ch];
+        if(p[11]!=0)z+=a[p[11]+ch];
+    }else if(p[0]==2){
+        z=max(max(pixel(y,x,ch),pixel(y,x+1,ch)),max(pixel(y+1,x,ch),pixel(y+1,x+1,ch)));
+    }else if(p[0]==3){
+        float lim=float(p[5]-1);
+        z=bilinear(clamp(y*0.25-0.375,0,lim),clamp(x*0.25-0.375,0,lim),ch);
+    }else{ // deformable 3x3, two offset groups
+        int t=int(r%9);
+        r/=9;
+        uint pos=uint(t)+(ch>=p[6]/2?9:0),d=p[8]+r*54;
+        vec2 uv=vec2(int(r/side)+t/3-1,int(r%side)+t%3-1)+vec2(a[d+2*pos],a[d+2*pos+1]);
+        precise vec2 grid=(((uv+0.5)*2/float(side)-1)+1)*float(side)*0.5-0.5;
+        if(all(greaterThan(grid,vec2(-1)))&&all(lessThan(grid,vec2(side))))
+            z=bilinear(grid.x,grid.y,ch)/(1+exp(-a[d+36+pos]));
+    }
+    a[p[2]+i]=z;
+}

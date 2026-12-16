@@ -1,0 +1,1864 @@
+{
+  "file_bytes": 87915364,
+  "tensor_count": 175,
+  "elements": 21973927,
+  "dtype_counts": {
+    "I64": 2,
+    "F32": 173
+  },
+  "metadata": {
+    "format": "pt"
+  },
+  "tensors": {
+    "model.encoder.pope.0.norm.num_batches_tracked": {
+      "dtype": "I64",
+      "shape": [],
+      "data_offsets": [
+        0,
+        8
+      ]
+    },
+    "model.encoder.pope.1.norm.num_batches_tracked": {
+      "dtype": "I64",
+      "shape": [],
+      "data_offsets": [
+        8,
+        16
+      ]
+    },
+    "model.decoder.fc.bias": {
+      "dtype": "F32",
+      "shape": [
+        19685
+      ],
+      "data_offsets": [
+        16,
+        78756
+      ]
+    },
+    "model.decoder.fc.weight": {
+      "dtype": "F32",
+      "shape": [
+        19685,
+        256
+      ],
+      "data_offsets": [
+        78756,
+        20236196
+      ]
+    },
+    "model.encoder.last_stage_layer.last_conv.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        384
+      ],
+      "data_offsets": [
+        20236196,
+        20629412
+      ]
+    },
+    "model.encoder.pope.0.conv.weight": {
+      "dtype": "F32",
+      "shape": [
+        64,
+        3,
+        3,
+        3
+      ],
+      "data_offsets": [
+        20629412,
+        20636324
+      ]
+    },
+    "model.encoder.pope.0.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        64
+      ],
+      "data_offsets": [
+        20636324,
+        20636580
+      ]
+    },
+    "model.encoder.pope.0.norm.running_mean": {
+      "dtype": "F32",
+      "shape": [
+        64
+      ],
+      "data_offsets": [
+        20636580,
+        20636836
+      ]
+    },
+    "model.encoder.pope.0.norm.running_var": {
+      "dtype": "F32",
+      "shape": [
+        64
+      ],
+      "data_offsets": [
+        20636836,
+        20637092
+      ]
+    },
+    "model.encoder.pope.0.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        64
+      ],
+      "data_offsets": [
+        20637092,
+        20637348
+      ]
+    },
+    "model.encoder.pope.1.conv.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        64,
+        3,
+        3
+      ],
+      "data_offsets": [
+        20637348,
+        20932260
+      ]
+    },
+    "model.encoder.pope.1.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        20932260,
+        20932772
+      ]
+    },
+    "model.encoder.pope.1.norm.running_mean": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        20932772,
+        20933284
+      ]
+    },
+    "model.encoder.pope.1.norm.running_var": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        20933284,
+        20933796
+      ]
+    },
+    "model.encoder.pope.1.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        20933796,
+        20934308
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        20934308,
+        20934820
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        20934820,
+        20959908
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        20959908,
+        20960420
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        20960420,
+        20960932
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        512
+      ],
+      "data_offsets": [
+        20960932,
+        20962980
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        512,
+        128
+      ],
+      "data_offsets": [
+        20962980,
+        21225124
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        21225124,
+        21225636
+      ]
+    },
+    "model.encoder.stages.0.blocks.0.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        512
+      ],
+      "data_offsets": [
+        21225636,
+        21487780
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        21487780,
+        21488292
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        21488292,
+        21513380
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        21513380,
+        21513892
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        21513892,
+        21514404
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        512
+      ],
+      "data_offsets": [
+        21514404,
+        21516452
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        512,
+        128
+      ],
+      "data_offsets": [
+        21516452,
+        21778596
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        21778596,
+        21779108
+      ]
+    },
+    "model.encoder.stages.0.blocks.1.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        512
+      ],
+      "data_offsets": [
+        21779108,
+        22041252
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22041252,
+        22041764
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        22041764,
+        22066852
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22066852,
+        22067364
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22067364,
+        22067876
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        512
+      ],
+      "data_offsets": [
+        22067876,
+        22069924
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        512,
+        128
+      ],
+      "data_offsets": [
+        22069924,
+        22332068
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22332068,
+        22332580
+      ]
+    },
+    "model.encoder.stages.0.blocks.2.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        512
+      ],
+      "data_offsets": [
+        22332580,
+        22594724
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22594724,
+        22595236
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        22595236,
+        22620324
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22620324,
+        22620836
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22620836,
+        22621348
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        512
+      ],
+      "data_offsets": [
+        22621348,
+        22623396
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        512,
+        128
+      ],
+      "data_offsets": [
+        22623396,
+        22885540
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        22885540,
+        22886052
+      ]
+    },
+    "model.encoder.stages.0.blocks.3.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        512
+      ],
+      "data_offsets": [
+        22886052,
+        23148196
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23148196,
+        23148708
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        23148708,
+        23173796
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23173796,
+        23174308
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23174308,
+        23174820
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        512
+      ],
+      "data_offsets": [
+        23174820,
+        23176868
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        512,
+        128
+      ],
+      "data_offsets": [
+        23176868,
+        23439012
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23439012,
+        23439524
+      ]
+    },
+    "model.encoder.stages.0.blocks.4.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        512
+      ],
+      "data_offsets": [
+        23439524,
+        23701668
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23701668,
+        23702180
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        23702180,
+        23727268
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23727268,
+        23727780
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23727780,
+        23728292
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        512
+      ],
+      "data_offsets": [
+        23728292,
+        23730340
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        512,
+        128
+      ],
+      "data_offsets": [
+        23730340,
+        23992484
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "data_offsets": [
+        23992484,
+        23992996
+      ]
+    },
+    "model.encoder.stages.0.blocks.5.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        128,
+        512
+      ],
+      "data_offsets": [
+        23992996,
+        24255140
+      ]
+    },
+    "model.encoder.stages.0.downsample.conv.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        24255140,
+        24256164
+      ]
+    },
+    "model.encoder.stages.0.downsample.conv.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        128,
+        3,
+        3
+      ],
+      "data_offsets": [
+        24256164,
+        25435812
+      ]
+    },
+    "model.encoder.stages.0.downsample.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        25435812,
+        25436836
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        25436836,
+        25437860
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        25437860,
+        25488036
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        25488036,
+        25489060
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        25489060,
+        25490084
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        1024
+      ],
+      "data_offsets": [
+        25490084,
+        25494180
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        256
+      ],
+      "data_offsets": [
+        25494180,
+        26542756
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        26542756,
+        26543780
+      ]
+    },
+    "model.encoder.stages.1.blocks.0.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        1024
+      ],
+      "data_offsets": [
+        26543780,
+        27592356
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.dwconv.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        27592356,
+        27593380
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.dwconv.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        1,
+        7,
+        7
+      ],
+      "data_offsets": [
+        27593380,
+        27643556
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.norm.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        27643556,
+        27644580
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        27644580,
+        27645604
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.pw1.bias": {
+      "dtype": "F32",
+      "shape": [
+        1024
+      ],
+      "data_offsets": [
+        27645604,
+        27649700
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.pw1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        256
+      ],
+      "data_offsets": [
+        27649700,
+        28698276
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.pw2.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        28698276,
+        28699300
+      ]
+    },
+    "model.encoder.stages.1.blocks.1.pw2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        1024
+      ],
+      "data_offsets": [
+        28699300,
+        29747876
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        29747876,
+        30403236
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        640
+      ],
+      "data_offsets": [
+        30403236,
+        31058596
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        31058596,
+        31713956
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        31713956,
+        31714980
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        31714980,
+        31716004
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        31716004,
+        31717028
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        256
+      ],
+      "data_offsets": [
+        31717028,
+        31979172
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        768
+      ],
+      "data_offsets": [
+        31979172,
+        31982244
+      ]
+    },
+    "model.encoder.stages.1.blocks.2.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        768,
+        256
+      ],
+      "data_offsets": [
+        31982244,
+        32768676
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        32768676,
+        33424036
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        640
+      ],
+      "data_offsets": [
+        33424036,
+        34079396
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        34079396,
+        34734756
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        34734756,
+        34735780
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        34735780,
+        34736804
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        34736804,
+        34737828
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        256
+      ],
+      "data_offsets": [
+        34737828,
+        34999972
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        768
+      ],
+      "data_offsets": [
+        34999972,
+        35003044
+      ]
+    },
+    "model.encoder.stages.1.blocks.3.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        768,
+        256
+      ],
+      "data_offsets": [
+        35003044,
+        35789476
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        35789476,
+        36444836
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        640
+      ],
+      "data_offsets": [
+        36444836,
+        37100196
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        37100196,
+        37755556
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        37755556,
+        37756580
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        37756580,
+        37757604
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        37757604,
+        37758628
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        256
+      ],
+      "data_offsets": [
+        37758628,
+        38020772
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        768
+      ],
+      "data_offsets": [
+        38020772,
+        38023844
+      ]
+    },
+    "model.encoder.stages.1.blocks.4.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        768,
+        256
+      ],
+      "data_offsets": [
+        38023844,
+        38810276
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        38810276,
+        39465636
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        640
+      ],
+      "data_offsets": [
+        39465636,
+        40120996
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        640,
+        256
+      ],
+      "data_offsets": [
+        40120996,
+        40776356
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        40776356,
+        40777380
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        40777380,
+        40778404
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        256
+      ],
+      "data_offsets": [
+        40778404,
+        40779428
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        256
+      ],
+      "data_offsets": [
+        40779428,
+        41041572
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        768
+      ],
+      "data_offsets": [
+        41041572,
+        41044644
+      ]
+    },
+    "model.encoder.stages.1.blocks.5.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        768,
+        256
+      ],
+      "data_offsets": [
+        41044644,
+        41831076
+      ]
+    },
+    "model.encoder.stages.1.downsample.conv.bias": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        41831076,
+        41832612
+      ]
+    },
+    "model.encoder.stages.1.downsample.conv.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        256,
+        3,
+        3
+      ],
+      "data_offsets": [
+        41832612,
+        45371556
+      ]
+    },
+    "model.encoder.stages.1.downsample.norm.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        45371556,
+        45373092
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        45373092,
+        46945956
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        1024
+      ],
+      "data_offsets": [
+        46945956,
+        48518820
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        48518820,
+        50091684
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        50091684,
+        50093220
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        50093220,
+        50094756
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        50094756,
+        50096292
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        384
+      ],
+      "data_offsets": [
+        50096292,
+        50686116
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        1152
+      ],
+      "data_offsets": [
+        50686116,
+        50690724
+      ]
+    },
+    "model.encoder.stages.2.blocks.0.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        1152,
+        384
+      ],
+      "data_offsets": [
+        50690724,
+        52460196
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        52460196,
+        54033060
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        1024
+      ],
+      "data_offsets": [
+        54033060,
+        55605924
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        55605924,
+        57178788
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        57178788,
+        57180324
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        57180324,
+        57181860
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        57181860,
+        57183396
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        384
+      ],
+      "data_offsets": [
+        57183396,
+        57773220
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        1152
+      ],
+      "data_offsets": [
+        57773220,
+        57777828
+      ]
+    },
+    "model.encoder.stages.2.blocks.1.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        1152,
+        384
+      ],
+      "data_offsets": [
+        57777828,
+        59547300
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        59547300,
+        61120164
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        1024
+      ],
+      "data_offsets": [
+        61120164,
+        62693028
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        62693028,
+        64265892
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        64265892,
+        64267428
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        64267428,
+        64268964
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        64268964,
+        64270500
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        384
+      ],
+      "data_offsets": [
+        64270500,
+        64860324
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        1152
+      ],
+      "data_offsets": [
+        64860324,
+        64864932
+      ]
+    },
+    "model.encoder.stages.2.blocks.2.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        1152,
+        384
+      ],
+      "data_offsets": [
+        64864932,
+        66634404
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        66634404,
+        68207268
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        1024
+      ],
+      "data_offsets": [
+        68207268,
+        69780132
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        69780132,
+        71352996
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        71352996,
+        71354532
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        71354532,
+        71356068
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        71356068,
+        71357604
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        384
+      ],
+      "data_offsets": [
+        71357604,
+        71947428
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        1152
+      ],
+      "data_offsets": [
+        71947428,
+        71952036
+      ]
+    },
+    "model.encoder.stages.2.blocks.3.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        1152,
+        384
+      ],
+      "data_offsets": [
+        71952036,
+        73721508
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        73721508,
+        75294372
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        1024
+      ],
+      "data_offsets": [
+        75294372,
+        76867236
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        76867236,
+        78440100
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        78440100,
+        78441636
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        78441636,
+        78443172
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        78443172,
+        78444708
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        384
+      ],
+      "data_offsets": [
+        78444708,
+        79034532
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        1152
+      ],
+      "data_offsets": [
+        79034532,
+        79039140
+      ]
+    },
+    "model.encoder.stages.2.blocks.4.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        1152,
+        384
+      ],
+      "data_offsets": [
+        79039140,
+        80808612
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.mlp.w1.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        80808612,
+        82381476
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.mlp.w2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        1024
+      ],
+      "data_offsets": [
+        82381476,
+        83954340
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.mlp.w3.weight": {
+      "dtype": "F32",
+      "shape": [
+        1024,
+        384
+      ],
+      "data_offsets": [
+        83954340,
+        85527204
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.norm1.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        85527204,
+        85528740
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.norm2.weight": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        85528740,
+        85530276
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.proj.bias": {
+      "dtype": "F32",
+      "shape": [
+        384
+      ],
+      "data_offsets": [
+        85530276,
+        85531812
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.proj.weight": {
+      "dtype": "F32",
+      "shape": [
+        384,
+        384
+      ],
+      "data_offsets": [
+        85531812,
+        86121636
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.qkv.bias": {
+      "dtype": "F32",
+      "shape": [
+        1152
+      ],
+      "data_offsets": [
+        86121636,
+        86126244
+      ]
+    },
+    "model.encoder.stages.2.blocks.5.qkv.weight": {
+      "dtype": "F32",
+      "shape": [
+        1152,
+        384
+      ],
+      "data_offsets": [
+        86126244,
+        87895716
+      ]
+    }
+  }
+}

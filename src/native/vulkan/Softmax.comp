@@ -1,0 +1,30 @@
+#version 450
+#include "common.glsl"
+layout(local_size_x=128) in;
+shared float tmp[128];
+void main(){
+    uint t=gl_LocalInvocationID.x,n=p[1],base=p[0]+gl_WorkGroupID.x*n;
+    float m=-3.402823e38;
+    for(uint i=t;i<n;i+=128)m=max(m,a[base+i]);
+    tmp[t]=m;
+    barrier();
+    for(uint d=64;d>0;d>>=1){
+        if(t<d)tmp[t]=max(tmp[t],tmp[t+d]);
+        barrier();
+    }
+    m=tmp[0];
+    barrier();
+    float z=0;
+    for(uint i=t;i<n;i+=128){
+        float v=exp(a[base+i]-m);
+        a[base+i]=v;
+        z+=v;
+    }
+    tmp[t]=z;
+    barrier();
+    for(uint d=64;d>0;d>>=1){
+        if(t<d)tmp[t]+=tmp[t+d];
+        barrier();
+    }
+    for(uint i=t;i<n;i+=128)a[base+i]/=tmp[0];
+}
