@@ -42,3 +42,15 @@ DET 卷积输出按真实生命周期复用，跳过完全覆盖输出的清零�
 独立诊断构建的最后一次请求 2034.11 ms，DET 1007.97 ms（骨干 855.17，含适配器 160.06、DCN 卷积 69.39；检测头 66.27），REC 1014.10 ms。8 线程跨行任务合计 7762.13 ms，占用率 95.68%，各线程尾部等待 0～105.8 ms。线性层、Attention、GELU、SwiGLU 各线程累计 3430.59 / 2748.52 / 504.18 / 302.70 ms。相对本轮内存复用前的诊断构建，累计请求分配 2973.98 → 1524.85 MiB，行任务 1452.9 → 294.27 MiB。统计包含嵌套耗时，不能直接相加。
 
 实际运行 cmake --build build/perf-cpu --config Release --parallel、ctest --test-dir build/perf-cpu -C Release --output-on-failure 通过 12/12。python build/perf-compare.py whole-5 whole-5v1 和 python build/perf-compare.py build/perf-cpu/final-20.json 通过，20 页 283 条结果与 v1.0.0 一致。未重新打包、未跑 GPU 或远端 CI。16 行分 9 种尺寸，可同尺寸配对 4 组。下一步验证独立注意力边界下的跨行 GEMM 合批，分别测 QK、Softmax、PV。FMA 有舍入差异风险，未启用。GELU 和 SwiGLU 仍走原精确函数。
+
+## 2026-12-16 | 8a1d0b5 后续整页优化
+
+分层累加 DET 聚合投影、共用请求内存、分块执行 DCN 扩展和残差、并行池化及 AVX2 采样。REC 大投影按 48 行分块，下采样按 24 行收集，保留 FP32 归约顺序。新增 AVX2 分块尾部、池化边缘和采样对拍。注意力增加 QK、Softmax、PV 分段计时。未更换模型、字典、预处理分辨率、C ABI。
+
+实际运行 cmake --build build/perf-cpu --config Release --parallel、ctest --test-dir build/perf-cpu -C Release --output-on-failure（12/12 通过）、cmake --build build/trace --config Release --target lw_openocr --parallel、python tools/perf/summarize_trace.py build/trace/next5.csv --threads 8 和 tools/perf/run_ab.py，具体命令和环境见 PERFORMANCE.md。500×500 商品页 8 线程 1924.50 → 1804.58 ms，峰值工作集 392.4 → 355.9 MiB，结束私有内存 140.7 → 142.1 MiB。
+
+20 页（含合成页）共 283 个区域，8 线程逐页交替，首轮总计 33.55 → 30.80 秒，反向轮 33.92 → 31.70 秒。两轮总耗时比 1.080×，逐页两轮速度比取中位数后 20/20 页加快。逐项核对文本、分数、多边形和四边形一致。这是回归一致性检查，不代表有人工标注的识别准确率。
+
+首次多页测试与 CTest 重叠。单独整批执行时，基线两轮 35.76 和 58.94 秒，时序波动明显。新增 `--interleave` 选项，让两个独立进程分别保持模型，每页串行测量，逐页及逐轮交换顺序，以缩短同一页两次测量的间隔。两进程同时驻留时系统内存总需求更高，表中单图内存沿用原有独立进程测法。
+
+本地 FMA 数值试验未满足逐项一致，不进入默认路径。未运行远端 CI，未更新安装包。下一步继续优化保留精确舍入顺序的 Softmax 与大投影。

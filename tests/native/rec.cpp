@@ -20,6 +20,53 @@ static_assert(!lw::select_cpu(LWOCR_ISA_AUTO,{false,false}).packed());
 static_assert(!lw::select_cpu(LWOCR_ISA_SCALAR,{true,true}).packed());
 static_assert(lw::select_cpu(LWOCR_ISA_AUTO,{true,true}).avx2());
 
+static bool check_avx_blocks(){
+#if defined(_M_X64) || defined(__x86_64__)
+    if(!lw::auto_cpu().avx2())return true;
+    constexpr int n=48,k=67;
+    for(int rows:{1,4,6,7,47,48,49,100}){
+        Vec weights(n*k),x(rows*k),expected(rows*n),out(rows*n,17.f);
+        for(int i=0;i<n*k;i++)weights[i]=float(i*23%101-50)/13;
+        for(int i=0;i<rows*k;i++)x[i]=float(i*13%37-18)/17;
+        for(int i=0;i<rows;i++)for(int j=0;j<n;j++)
+            for(int c=0;c<k;c++)expected[i*n+j]+=x[i*k+c]*weights[j/8*8*k+c*8+j%8];
+        int offset=0;
+        for(int width:{13,32,22}){
+            Vec slice(rows*width);
+            for(int i=0;i<rows;i++)
+                std::copy_n(x.data()+i*k+offset,width,slice.data()+i*width);
+            avx_project_slice(slice.data(),weights.data(),out.data(),rows,width,k,offset,n);
+            offset+=width;
+        }
+        if(out!=expected)return false;
+    }
+    constexpr int side=7,pitch=32*side;
+    Vec src(side*pitch);
+    for(int i=0;i<side*pitch;i++)src[i]=float(i*47%97-60)/13;
+    auto out=src;
+    for(int i=0;i<side;i++){
+        auto row=out.data()+i*pitch;
+        avx_pool2_row(row,i+1<side?row+pitch:nullptr,side);
+        for(int j=0;j<pitch;j++){
+            float best=src[i*pitch+j];
+            for(int dy=0;dy<2;dy++)for(int dx=0;dx<2;dx++){
+                int x=j+32*dx;
+                best=std::max(best,i+dy<side && x<pitch?src[(i+dy)*pitch+x]:0.f);
+            }
+            if(row[j]!=best)return false;
+        }
+    }
+    const float u=.273f,v=.812f,mask=.777f;
+    avx_sample(src.data()+16,src.data()+pitch+16,out.data(),32,16,u,v,mask);
+    for(int i=0;i<16;i++){
+        auto a=src.data()+16+i;
+        float top=(1-u)*a[0]+u*a[32],bottom=(1-u)*a[pitch]+u*a[pitch+32];
+        if(out[i]!=((1-v)*top+v*bottom)*mask)return false;
+    }
+#endif
+    return true;
+}
+
 static bool check_attention() {
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
@@ -76,7 +123,7 @@ static bool check_pool() {
 }
 
 int main(int argc,char** argv) {
-    if(argc==1 && (!check_attention() || !check_pool()))return 23;
+    if(argc==1 && (!check_avx_blocks() || !check_attention() || !check_pool()))return 23;
     uint8_t pixels[64]={255,0,0,255,0,0,0,0,255,0,0,255,0,0};
     Crop c{pixels,14,8,2,2,Format::RGB};
     auto rgb=preprocess(c);

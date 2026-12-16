@@ -60,40 +60,53 @@ Detector::Detector(const Path& dir,std::shared_ptr<CpuPool> scheduler,CpuPolicy 
 namespace {
 using V=std::vector<float>;
 using S=std::string;
-// Convolution outputs are fully overwritten. Keep the owning vector for
-// padded inputs and GPU transfers, and recycle exact-size CPU outputs per stage.
+// One detector call owns the slab. Only the caller allocates, before
+// publishing a tensor to the pool. Workers write disjoint output ranges.
 struct Arena {
-    using Block=std::unique_ptr<float[]>;
-    struct Slot {size_t count;Block data;};
-    std::vector<Slot> slots;
-    Block take(size_t count){
-        for(auto& slot:slots)if(slot.count==count && slot.data)return std::move(slot.data);
-        slots.push_back({count,nullptr});
-        return Block(new float[count]);
-    }
-    void release(size_t count,Block data) noexcept {
-        for(auto& slot:slots)if(!slot.data && slot.count==count){
-            slot.data=std::move(data);
-            return;
+    // Simultaneously live stem outputs: 800 x 800 x (32 + 16 + 32).
+    static constexpr size_t capacity=800u*800*80;
+    std::unique_ptr<float[]> slab;
+    struct Span {size_t start,count;};
+    std::vector<Span> live;
+
+    struct Return {
+        Arena* owner;
+        void operator()(float* data) const noexcept {
+            if(owner)owner->release(data);
+            else delete[] data;
         }
+    };
+    using Block=std::unique_ptr<float[],Return>;
+    Block take(size_t count){
+        if(!count)return {nullptr,Return{nullptr}};
+        if(!slab)slab.reset(new float[capacity]);
+        size_t start=0;
+        auto it=live.begin();
+        for(;it!=live.end();++it){
+            if(count<=it->start-start)break;
+            start=it->start+it->count;
+        }
+        // Reference execution can retain all six layer outputs at once.
+        if(count>capacity-start){
+            LW_SCOPE("det.overflow","",int(count));
+            return {new float[count],Return{nullptr}};
+        }
+        live.insert(it,{start,count});
+        return {slab.get()+start,Return{this}};
+    }
+    void release(float* data) noexcept {
+        auto offset=size_t(data-slab.get());
+        auto it=std::find_if(live.begin(),live.end(),[&](Span span){return span.start==offset;});
+        if(it==live.end())std::terminate();
+        live.erase(it);
     }
 };
 struct Storage {
     V values;
-    Arena* arena;
     size_t count;
     Arena::Block block;
-    Storage(size_t size,Arena* pool):values(pool?0:size),arena(pool),count(size),
-        block(pool?pool->take(size):nullptr){}
-    Storage(Storage&&)=default;
-    Storage& operator=(Storage&& other) noexcept {
-        std::swap(arena,other.arena);
-        std::swap(count,other.count);
-        block.swap(other.block);
-        values.swap(other.values);
-        return *this;
-    }
-    ~Storage(){if(block)arena->release(count,std::move(block));}
+    Storage(size_t size,Arena* pool):values(pool?0:size),count(size),
+        block(pool?pool->take(size):Arena::Block{nullptr,Arena::Return{nullptr}}){}
     size_t size() const{return block?count:values.size();}
     float* data(){return block?block.get():values.data();}
     const float* data()const{return block?block.get():values.data();}
@@ -175,7 +188,7 @@ T prepare(const rec::Crop& a,int h,int w){
 }
 float sigmoid(float x){return 1.f/(1.f+std::exp(-x));}
 // A deformable group shares one grid location and mask for all its channels.
-void sample_group(const T& t,float y,float x,float mask,int start,int count,float* dst){
+void sample_group(const T& t,float y,float x,float mask,int start,int count,float* dst,[[maybe_unused]] bool wide){
     if(!(x>-1&&x<t.n&&y>-1&&y<t.n)){
         std::fill_n(dst,count,0.f);
         return;
@@ -185,6 +198,9 @@ void sample_group(const T& t,float y,float x,float mask,int start,int count,floa
     if(i>=0 && j>=0 && i+1<t.n && j+1<t.n){
         auto a=t.at(i,j)+start,b=t.at(i,j+1)+start;
         auto c=t.at(i+1,j)+start,d=t.at(i+1,j+1)+start;
+#if defined(_M_X64) || defined(__x86_64__)
+        if(wide && count%8==0)return rec::avx_sample(a,c,dst,t.c,count,u,v,mask);
+#endif
         for(int k=0;k<count;k++)
             dst[k]=((1-v)*((1-u)*a[k]+u*b[k])+v*((1-u)*c[k]+u*d[k]))*mask;
     }else{
@@ -251,6 +267,15 @@ struct Net {
         int tile=wide && (out.n*out.n)%8==0?8:4;
         ranges(out.n*out.n/tile,[&](int begin,int end){
         const bool direct=k==1 && !sources && stride==1;
+#if defined(_M_X64) || defined(__x86_64__)
+        if(direct && wide && n==oc && n%16==0 && ic*n>=131072){
+            auto dst=out.a.data()+begin*tile*n;
+            int count=(end-begin)*tile;
+            rec::avx_project_slice(x.a.data()+begin*tile*ic,pack.data(),dst,count,ic,ic,0,n);
+            if(norm)rec::avx_bn(dst,norm->mean,norm->scale,norm->bias,count,oc,norm->relu);
+            return;
+        }
+#endif
         V patch(direct?0:tile*m),dst(n==oc?0:tile*n);
         // A 24-row group replaces three 8-row tiles with four 6-row tiles.
         int limit=end*tile;
@@ -277,7 +302,7 @@ struct Net {
                             int pos=g*9+t;
                             auto grid=[&](float z){return (((z+.5f)*2/x.n-1)+1)*x.n*.5f-.5f;};
                             float sy=grid(iy+d[2*pos]),sx=grid(ix+d[2*pos+1]),mask=sigmoid(d[36+pos]);
-                            sample_group(x,sy,sx,mask,g*ic/2,ic/2,p+g*ic/2);
+                            sample_group(x,sy,sx,mask,g*ic/2,ic/2,p+g*ic/2,wide);
                         }
                     }else if(iy<0||ix<0||iy>=x.n||ix>=x.n)std::fill_n(p,ic,0.f);
                     else if(sources){
@@ -357,10 +382,31 @@ struct Net {
             for(int i=first*x.n*x.c;i<last*x.n*x.c;i++)dst[i]+=src[i];
         });
     }
-    T stem(T x)const{
-        S p="backbone.features.stem.stem";
-        x=block(x,p+"1",2);
-        auto b=block(block(x,p+"2a"),p+"2b");
+    void pool2(T& x)const{
+        LW_SCOPE("det.pool2");
+#if defined(_M_X64) || defined(__x86_64__)
+        if(cpu.avx2()){
+            // Save only the first row of each adjacent stripe before
+            // workers start replacing their own rows in place.
+            const int lanes=std::min(x.n,det.pool->size());
+            const int pitch=x.n*32;
+            V halo((lanes-1)*pitch);
+            for(int lane=1;lane<lanes;lane++)
+                std::copy_n(x.at(x.n*lane/lanes,0),pitch,halo.data()+(lane-1)*pitch);
+            det.pool->run(lanes,[&](int lane,int active){
+                const int begin=x.n*lane/active,end=x.n*(lane+1)/active;
+                for(int y=begin;y<end;y++){
+                    auto row=x.a.data()+y*pitch;
+                    auto next=y+1<end?row+pitch:lane+1<active?halo.data()+lane*pitch:nullptr;
+                    rec::avx_pool2_row(row,next,x.n);
+                }
+            });
+            return;
+        }
+#endif
+        pool2_scalar(x);
+    }
+    static void pool2_scalar(T& x){
         // Forward 2x2 max only reads this pixel and its unmodified right/lower neighbors.
         for(int y=0;y<x.n;y++)for(int j=0;j<x.n;j++){
             float* dst=x.a.data()+(y*x.n+j)*32;
@@ -373,48 +419,109 @@ struct Net {
                     dst[c]=std::max({dst[c],x.get(y+1,j,c),x.get(y,j+1,c),x.get(y+1,j+1,c)});
             }
         }
+    }
+    T stem(T x)const{
+        S p="backbone.features.stem.stem";
+        x=block(x,p+"1",2);
+        auto b=block(block(x,p+"2a"),p+"2b");
+        pool2(x);
         std::vector<const T*> sources{&x,&b};
         auto reduced=conv(x,p+"3.conv",2,nullptr,&sources);
         x=T(0,0);
         b=T(0,0);
-        arena.slots.clear();
         return block(bn(std::move(reduced),p+"3.bn"),p+"4");
+    }
+#if defined(_M_X64) || defined(__x86_64__)
+    // Consume each dense-block feature map twice: once here and once as
+    // the next layer's input. Never build the full channel concatenation.
+    T aggregate(const T& x,const S& q,int s,const Detector::Filter& filter)const{
+        const S name=q+".aggregation.0.conv";
+        T out(x.n,filter.oc,&arena);
+        int offset=0;
+        auto append=[&](const T& input){
+            LW_SCOPE("det.slice",name.c_str(),input.n*input.n,input.c,out.c);
+            if(input.n!=out.n || offset+input.c>filter.ic)throw std::logic_error("aggregation shape");
+            ranges(input.n*input.n,[&](int begin,int end){
+                rec::avx_project_slice(input.a.data()+begin*input.c,filter.values.data(),
+                    out.a.data()+begin*out.c,end-begin,input.c,filter.ic,offset,out.c);
+            });
+            offset+=input.c;
+        };
+        append(x);
+        T prev(0,0);
+        for(int l=0;l<6;l++){
+            S key=q+".layers."+std::to_string(l);
+            const T& src=l?prev:x;
+            prev=s==2?block(block(src,key+".conv1",1,false),key+".conv2"):block(src,key);
+            append(prev);
+        }
+        if(offset!=filter.ic)throw std::logic_error("incomplete aggregation");
+        return out;
+    }
+#endif
+    T reduce(const T& x,const S& q,int s)const{
+#if defined(_M_X64) || defined(__x86_64__)
+        const auto& filter=det.filters.at(q+".aggregation.0.conv.weight");
+        if(cpu.avx2() && filter.k==1 && filter.oc%16==0)
+            return aggregate(x,q,s,filter);
+#endif
+        std::vector<T> layers;
+        layers.reserve(6);
+        std::vector<const T*> sources{&x};
+        for(int l=0;l<6;l++){
+            S key=q+".layers."+std::to_string(l);
+            auto& src=*sources.back();
+            layers.push_back(s==2?block(block(src,key+".conv1",1,false),key+".conv2"):block(src,key));
+            sources.push_back(&layers.back());
+        }
+        return conv(x,q+".aggregation.0.conv",1,nullptr,&sources);
+    }
+    void expand_add(T& x,const T& y,const S& prefix)const{
+#if defined(_M_X64) || defined(__x86_64__)
+        const auto& f=det.filters.at(prefix+"expand.weight");
+        if(cpu.avx2() && f.k==1 && y.c==f.ic && x.c==f.oc && f.oc%16==0 && x.n==y.n){
+            // Normalize a short strip and consume it before writing the next.
+            // Materializing the full expansion would cost up to 78 MiB.
+            LW_SCOPE("det.expand",prefix.c_str(),x.n*x.n,y.c,x.c);
+            auto mean=get(prefix+"bn3.running_mean").data();
+            auto scale=get(prefix+"bn3.weight").data();
+            auto bias=get(prefix+"bn3.bias").data();
+            ranges(x.n*x.n,[&](int begin,int end){
+                constexpr int strip=48;
+                V tile(strip*x.c);
+                for(int i=begin;i<end;i+=strip){
+                    int count=std::min(strip,end-i);
+                    rec::avx_project_slice(y.a.data()+i*y.c,f.values.data(),tile.data(),
+                                           count,y.c,y.c,0,x.c);
+                    rec::avx_bn(tile.data(),mean,scale,bias,count,x.c,false);
+                    auto dst=x.a.data()+i*x.c;
+                    for(int j=0;j<count*x.c;j++)dst[j]+=tile[j];
+                }
+            });
+            return;
+        }
+#endif
+        add(x,bn(conv(y,prefix+"expand"),prefix+"bn3",false));
     }
     T stage(T x,int s)const{
         S n="stages_"+std::to_string(s),p="backbone.features."+n;
         if(s)x=block(x,p+".downsample",2,false);
         for(int b=0;b<(s==2?3:1);b++){
             S q=p+".blocks."+std::to_string(b);
-            // Retain each layer once. Gather the concatenated channels only for
-            // the current microkernel instead of allocating a full NHWC copy.
-            std::vector<T> layers;
-            layers.reserve(6);
-            std::vector<const T*> sources{&x};
-            for(int l=0;l<6;l++){
-                S key=q+".layers."+std::to_string(l);
-                auto& src=*sources.back();
-                layers.push_back(s==2?block(block(src,key+".conv1",1,false),key+".conv2"):block(src,key));
-                sources.push_back(&layers.back());
-            }
-            auto reduced=conv(x,q+".aggregation.0.conv",1,nullptr,&sources);
-            layers.clear();
+            auto reduced=reduce(x,q,s);
             if(!b)x=T(0,0);
-            // The next projection has different channel counts. Do not
-            // retain the concatenation inputs past their last consumer.
-            if(s<2)arena.slots.clear();
             reduced=bn(std::move(reduced),q+".aggregation.0.bn");
             auto y=block(reduced,q+".aggregation.1");
             if(b)add(y,x);
             x=std::move(y);
         }
         if(s){
-            arena.slots.clear();
             LW_SCOPE("det.adapter");
             S a="backbone.dcn_adapters."+n+".";
             auto y=bn(conv(x,a+"reduce"),a+"bn1");
             auto d=bias(y,a+"dcn.conv_offset");
             y=bn(conv(y,a+"dcn",1,&d),a+"bn2");
-            add(x,bn(conv(y,a+"expand"),a+"bn3",false));
+            expand_add(x,y,a);
         }
         return x;
     }
@@ -478,11 +585,7 @@ struct Net {
         {
             LW_SCOPE("det.backbone");
             x=stem(std::move(x));
-            for(int s=0;s<3;s++){
-                arena.slots.clear();
-                x=stage(std::move(x),s);
-            }
-            arena.slots.clear();
+            for(int s=0;s<3;s++)x=stage(std::move(x),s);
         }
         {
             LW_SCOPE("det.neck");

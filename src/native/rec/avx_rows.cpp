@@ -1,6 +1,8 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
+#include "../core/profile.h"
 #include <cmath>
+#include <algorithm>
 namespace lw::rec {
 void avx_depthwise(const float* x,const float* taps,float* out,int size,int side,
                    int c,int k,int stride,int begin,int end){
@@ -43,27 +45,32 @@ void avx_local(const float* x,const float* w,const float* b,float* z,int h,int w
 }
 // Eight queries per block. Keep exp and the FP64 sum in the original order.
 void avx_attention8(float* dots,const float* values,float* dst,int n,int stride){
-    const auto divisor=_mm256_set1_ps(std::sqrt(32.f));
-    for(int r=0;r<8;r++){
-        float* row=dots+r*n;
-        auto high=_mm256_set1_ps(-INFINITY);
-        for(int j=0;j<n;j+=8){
-            auto x=_mm256_div_ps(_mm256_loadu_ps(row+j),divisor);
-            _mm256_storeu_ps(row+j,x);
-            high=_mm256_max_ps(high,x);
-        }
-        float peaks[8];
-        _mm256_storeu_ps(peaks,high);
-        float peak=peaks[0];
-        for(int j=1;j<8;j++)if(peaks[j]>peak)peak=peaks[j];
-        double total=0;
-        for(int j=0;j<n;j++)total+=(row[j]=std::exp(row[j]-peak));
-        const auto scale=_mm256_set1_pd(total);
-        for(int j=0;j<n;j+=4){
-            auto v=_mm256_cvtps_pd(_mm_loadu_ps(row+j));
-            _mm_storeu_ps(row+j,_mm256_cvtpd_ps(_mm256_div_pd(v,scale)));
+    {
+        LW_SCOPE("attention.softmax");
+        const auto divisor=_mm256_set1_ps(std::sqrt(32.f));
+        for(int r=0;r<8;r++){
+            float* row=dots+r*n;
+            auto high=_mm256_set1_ps(-INFINITY);
+            for(int j=0;j<n;j+=8){
+                auto x=_mm256_div_ps(_mm256_loadu_ps(row+j),divisor);
+                _mm256_storeu_ps(row+j,x);
+                high=_mm256_max_ps(high,x);
+            }
+            float peaks[8];
+            _mm256_storeu_ps(peaks,high);
+            float peak=peaks[0];
+            for(int j=1;j<8;j++)if(peaks[j]>peak)peak=peaks[j];
+            for(int j=0;j<n;j++)row[j]=std::exp(row[j]-peak);
+            double total=0;
+            for(int j=0;j<n;j++)total+=row[j];
+            const auto scale=_mm256_set1_pd(total);
+            for(int j=0;j<n;j+=4){
+                auto v=_mm256_cvtps_pd(_mm_loadu_ps(row+j));
+                _mm_storeu_ps(row+j,_mm256_cvtpd_ps(_mm256_div_pd(v,scale)));
+            }
         }
     }
+    LW_SCOPE("attention.pv");
     // Reuse the same value vector for four queries, preserving key order.
     for(int r=0;r<8;r+=4)for(int d=0;d<32;d+=16){
         __m256 a[4]{},b[4]{};
@@ -83,6 +90,32 @@ void avx_attention8(float* dots,const float* values,float* dst,int n,int stride)
     }
 }
 
+// Process left to right. The next input pixel has not been overwritten.
+// Reverse operands for maxps so equal values retain the first operand.
+void avx_pool2_row(float* row,const float* below,int width){
+    const auto zero=_mm256_setzero_ps();
+    for(int j=0;j<width;j++)for(int d=0;d<32;d+=8){
+        const int i=32*j+d;
+        auto a=_mm256_loadu_ps(row+i);
+        auto b=below?_mm256_loadu_ps(below+i):zero;
+        auto c=j+1<width?_mm256_loadu_ps(row+i+32):zero;
+        auto e=below && j+1<width?_mm256_loadu_ps(below+i+32):zero;
+        _mm256_storeu_ps(row+i,_mm256_max_ps(_mm256_max_ps(e,c),_mm256_max_ps(b,a)));
+    }
+}
+void avx_sample(const float* top,const float* bottom,float* dst,int pitch,int count,
+                float u,float v,float mask){
+    auto x0=_mm256_set1_ps(1-u),x1=_mm256_set1_ps(u);
+    auto y0=_mm256_set1_ps(1-v),y1=_mm256_set1_ps(v);
+    for(int i=0;i<count;i+=8){
+        auto a=_mm256_add_ps(_mm256_mul_ps(x0,_mm256_loadu_ps(top+i)),
+                             _mm256_mul_ps(x1,_mm256_loadu_ps(top+pitch+i)));
+        auto b=_mm256_add_ps(_mm256_mul_ps(x0,_mm256_loadu_ps(bottom+i)),
+                             _mm256_mul_ps(x1,_mm256_loadu_ps(bottom+pitch+i)));
+        auto t=_mm256_add_ps(_mm256_mul_ps(y0,a),_mm256_mul_ps(y1,b));
+        _mm256_storeu_ps(dst+i,_mm256_mul_ps(t,_mm256_set1_ps(mask)));
+    }
+}
 void avx_bn(float* x,const float* mean,const float* scale,const float* bias,
             int pixels,int channels,bool relu){
     for(int i=0;i<pixels;i++,x+=channels)for(int j=0;j<channels;j+=8){
@@ -113,6 +146,43 @@ void avx_head6(const float* const* rows,const float* weights,float* dst){
         for(int r=0;r<6;r++){
             _mm256_storeu_ps(dst+r*32+j,lo[r]);
             _mm256_storeu_ps(dst+r*32+j+8,hi[r]);
+        }
+    }
+}
+// Packed B is [N/8, full_k, 8]. The channel slices form one reduction,
+// so reloading the FP32 partial sum does not change accumulation order.
+template<int R>
+static void slice_tile(const float* x,const float* w,float* dst,
+                       int channels,int full_k,int n,bool first){
+    __m256 lo[R],hi[R];
+    for(int r=0;r<R;++r){
+        lo[r]=first?_mm256_setzero_ps():_mm256_loadu_ps(dst+r*n);
+        hi[r]=first?_mm256_setzero_ps():_mm256_loadu_ps(dst+r*n+8);
+    }
+    for(int i=0;i<channels;i++,w+=8){
+        auto left=_mm256_loadu_ps(w),right=_mm256_loadu_ps(w+8*full_k);
+        for(int r=0;r<R;r++){
+            auto v=_mm256_broadcast_ss(x+r*channels+i);
+            lo[r]=_mm256_add_ps(lo[r],_mm256_mul_ps(v,left));
+            hi[r]=_mm256_add_ps(hi[r],_mm256_mul_ps(v,right));
+        }
+    }
+    for(int r=0;r<R;r++){
+        _mm256_storeu_ps(dst+r*n,lo[r]);
+        _mm256_storeu_ps(dst+r*n+8,hi[r]);
+    }
+}
+void avx_project_slice(const float* x,const float* weights,float* dst,
+                       int rows,int channels,int full_k,int offset,int n){
+    for(int m=0;m<rows;m+=48){
+        const int end=std::min(m+48,rows);
+        for(int j=0;j<n;j+=16){
+            auto w=weights+j*full_k+offset*8;
+            int i=m;
+            for(;i+6<=end;i+=6)
+                slice_tile<6>(x+i*channels,w,dst+i*n+j,channels,full_k,n,offset==0);
+            for(;i<end;i++)
+                slice_tile<1>(x+i*channels,w,dst+i*n+j,channels,full_k,n,offset==0);
         }
     }
 }

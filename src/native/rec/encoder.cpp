@@ -57,6 +57,11 @@ Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bia
 static void project_block(CpuPolicy cpu,const float* x,const float* weights,float* y,
                           size_t rows,int in,int out,int n,const float* b) {
 #if defined(_M_X64) || defined(__x86_64__)
+    if(cpu.avx2() && n==out && n%16==0 && rows>=48 && in*n>=131072){
+        avx_project_slice(x,weights,y,int(rows),in,in,0,n);
+        if(b)for(size_t i=0;i<rows;i++)for(int j=0;j<out;j++)y[i*out+j]+=b[j];
+        return;
+    }
     // CTC projection: finish all tokens while a 128 KiB weight panel
     // is hot. Only the final panel contains padded vocabulary entries.
     if(cpu.avx2() && n>=4096 && in==256){
@@ -174,6 +179,35 @@ Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int str
     const auto& b=param(name+".conv.bias");
     int oc=c+128;
     Vec z((h/stride)*w*oc);
+#if defined(_M_X64) || defined(__x86_64__)
+    if(cpu.avx2()){
+        // The two downsample layers have 1152/2304 inputs per row.
+        // Gather in the original channel-major order, retaining one strip.
+        constexpr int strip=24;
+        Vec patch(strip*c*9);
+        for(int base=0;base<h/stride*w;base+=strip){
+            int count=std::min(strip,h/stride*w-base);
+            for(int i=0;i<count;i++){
+                const int y=(base+i)/w*stride,j=(base+i)%w;
+                float* dst=patch.data()+i*c*9;
+                for(int t=0;t<9;t++){
+                    int r=y+t/3-1,col=j+t%3-1;
+                    if(r<0 || r>=h || col<0 || col>=w){
+                        for(int k=0;k<c;k++)dst[k*9+t]=0;
+                    }else{
+                        auto src=x.data()+(r*w+col)*c;
+                        for(int k=0;k<c;k++)dst[k*9+t]=src[k];
+                    }
+                }
+            }
+            auto dst=z.data()+base*oc;
+            avx_project_slice(patch.data(),a.data(),dst,count,c*9,c*9,0,oc);
+            for(int i=0;i<count;i++)for(int k=0;k<oc;k++)dst[i*oc+k]+=b[k];
+        }
+        norm(z,name+".norm",oc);
+        return z;
+    }
+#endif
     // Gather the 3x3 neighborhood in OIHW order for contiguous dot products.
     Vec patch((cpu.packed()?4:1)*c*9);
     for(int y=0;y<h;y+=stride) for(int j=0;j<w;++j) {
@@ -263,7 +297,10 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
                     for(int i=0;i<n;i+=8){
                         for(int r=0;r<8;r++)
                             std::copy_n(qkv.data()+(i+r)*3*c+head,32,queries+r*32);
-                        avx_rows(queries,keys,dots,32,n,8);
+                        {
+                            LW_SCOPE("attention.qk");
+                            avx_rows(queries,keys,dots,32,n,8);
+                        }
                         avx_attention8(dots,values,z.data()+i*c+head,n,c);
                     }
                 }

@@ -84,3 +84,34 @@ if($LASTEXITCODE){exit 1}
 python build/perf-compare.py whole-5 whole-5v1
 
 ```
+
+## 2026-12-16 | 整页 FP32 分块计算与内存复用
+
+基线为 `8a1d0b5`，候选 DLL SHA-256 为 `3807817862d2c5eb554326c6699afb49a1b398228d919d338126bdd45c511f51`。Windows x64、Ryzen 7 7735H、MSVC Release、CPU AUTO，使用原有模型与分辨率策略。以下是同机交替启动独立进程测得的完整 CTC 调用，未打开诊断采集。
+
+| 500×500 商品页，16 行 | 基线 ms | 候选 ms | 配对加速中位数 | 峰值工作集 MiB | 结束时私有内存 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8 线程，4 轮 | 1924.50 | 1804.58 | 1.080× | 392.4 → 355.9 | 140.7 → 142.1 |
+| 4 线程，2 轮短测 | 2649.25 | 2577.63 | 1.029× | 389.8 → 346.6 | 139.0 → 138.7 |
+
+8 线程各轮速度比为 1.069、1.093、1.090、1.022。每进程先测一次冷调用，随后预热一次、测三次。4 线程在冷调用后直接测两次，仅供参考。表中两列耗时独立取中位数，速度比先在每轮内计算再取中位数。
+
+### 实现和复测
+
+- DET 按输入通道顺序分段累加聚合层，及时释放前一层。每个检测请求共用一片按固定模型前段三张同时存活特征图计算的 195.3125 MiB 工作区。空间不足或碎片过大时另行分配，跟踪事件为 `det.overflow`。池化按行分区，预先保留分区交界行。DCN 双线性采样使用 AVX2，扩展层按 48 个位置分块执行投影、BN 和残差加法。
+- REC 复用 6×16 AVX2 内核的分块策略处理大投影和下采样。Softmax 保持原有 exp 函数和 FP64 求和顺序。采集已分别记录 `attention.qk`、`attention.softmax`、`attention.pv`。采集版会额外记录大量小事件，只用于诊断。
+- 同图独立采样中，普通 C++ new 累计请求从上轮 1524.85 MiB 降至 540.97 MiB，未触发 DET 溢出分配。DET 886.56 ms、REC 926.16 ms。跨行任务占用率 93.97%。QK、Softmax、PV 的线程累计分别为 403.51、1916.22、349.62 ms，包含线程间重叠。
+- 本地另行编译的 FMA 实验在该图保留了 16 行文字，但区域坐标和部分分数有变化，未合入候选。
+
+预先将未修改的基线 DLL 保存到 `build/perf-cpu/8a1d0b5.dll`。使用未创建过的输出目录。
+
+```powershell
+python tools/perf/run_ab.py --base build/perf-cpu/8a1d0b5.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --threads 8 --warmup 1 --iterations 3 --rounds 4 --output build/next-5 build/page/page.ppm
+python tools/perf/run_ab.py --base build/perf-cpu/8a1d0b5.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --threads 4 --warmup 0 --iterations 2 --rounds 2 --output build/next-5w4 build/page/page.ppm
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+python tools/perf/run_ab.py --base build/perf-cpu/8a1d0b5.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --threads 8 --warmup 0 --iterations 1 --rounds 2 --interleave --output build/next-5pair $pages
+```
+
+20 页（含合成页）共 283 个区域，8 线程逐页交替，首轮总计 33.55 → 30.80 秒，反向轮 33.92 → 31.70 秒。两轮总耗时比 1.080×，逐页两轮速度比取中位数后 20/20 页加快。逐项核对文本、分数、多边形和四边形一致。这是回归一致性检查，不代表有人工标注的识别准确率。
+
+首次多页测试与 CTest 重叠。单独整批执行时，基线两轮 35.76 和 58.94 秒，时序波动明显。新增 `--interleave` 选项，让两个独立进程分别保持模型，每页串行测量，逐页及逐轮交换顺序，以缩短同一页两次测量的间隔。两进程同时驻留时系统内存总需求更高，表中单图内存沿用原有独立进程测法。

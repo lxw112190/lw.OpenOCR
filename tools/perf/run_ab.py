@@ -33,7 +33,7 @@ def memory():
     return data.peak_ws, data.private
 
 
-def measure(args, dll, isa):
+def measure(args, dll, isa, channel=None):
     lib = c.CDLL(str(dll.resolve()))
     def bind(name, *types, result=i):
         fn = getattr(lib, "lwocr_" + name)
@@ -94,9 +94,16 @@ def measure(args, dll, isa):
             actual = ISA[value.value]
             if actual == "auto" or (isa != "auto" and actual != isa):
                 raise ValueError("wrong ISA")
+        if channel is not None:
+            channel.send("ready")
+            channel.recv()
         cold, first = run(images[0])
+        if channel is not None:
+            channel.send("cold")
         results = []
         for idx, img in enumerate(images):
+            if channel is not None:
+                channel.recv()
             runs = []
             expected = first if idx == 0 else None
             for _ in range(args.warmup + args.iterations):
@@ -112,6 +119,10 @@ def measure(args, dll, isa):
                                 mean=mean, minimum=min(hot), maximum=max(hot),
                                 images_s=1000*args.batch/mean,
                                 chars_s=1000*sum(len(v[2]) for v in expected)/mean))
+            if channel is not None:
+                channel.send(idx)
+        if channel is not None:
+            channel.recv()
         peak, private = memory()
         return dict(config=dict(mode=args.mode, backend="cpu", precision="fp32", threads=args.threads,
                                 batch=args.batch, logical=cfg.batch, micro_requested=cfg.micro,
@@ -133,6 +144,48 @@ def parse_ppm(buf):
     return (*match.groups(), buf[match.end():])
 
 
+def paired_child(args, name, path, channel):
+    with channel:
+        isa = args.base_isa if name == "base" else args.isa
+        report = measure(args, getattr(args, name), isa, channel)
+        path.write_text(json.dumps(report, allow_nan=False), encoding="utf-8")
+
+
+def interleave(args, names, round_id):
+    """Keep both engines loaded. Never overlap timed calls or JSON serialization."""
+    import multiprocessing
+    ctx = multiprocessing.get_context("spawn")
+    workers = {}
+    try:
+        for name in names:
+            path = args.output / f"{round_id}-{name}.json"
+            parent, child = ctx.Pipe()
+            proc = ctx.Process(target=paired_child, args=(args, name, path, child))
+            proc.start()
+            child.close()
+            workers[name] = proc, parent
+            if parent.recv() != "ready":
+                raise RuntimeError(f"{name} failed to initialize")
+        for step in ["cold", *range(len(args.inputs))]:
+            order = names if step == "cold" or step % 2 == 0 else names[::-1]
+            for name in order:
+                channel = workers[name][1]
+                channel.send(step)
+                if channel.recv() != step:
+                    raise RuntimeError(f"{name} out of sync at {step}")
+        for proc, channel in workers.values():
+            channel.send("finish")
+            proc.join()
+            if proc.exitcode:
+                raise RuntimeError(f"benchmark child exited {proc.exitcode}")
+    finally:
+        for proc, channel in workers.values():
+            channel.close()
+            if proc.is_alive():
+                proc.terminate()
+            proc.join()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("inputs", nargs="+", type=Path)
@@ -148,6 +201,8 @@ def main():
     ap.add_argument("--iterations", type=int, default=7)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--interleave", action="store_true",
+                    help="alternate engines per input with two resident child processes")
     ap.add_argument("--child", choices=["base", "candidate"])
     args = ap.parse_args()
     if min(args.rounds, args.iterations, args.batch) < 1 or args.warmup < 0:
@@ -160,10 +215,14 @@ def main():
     reference, hashes, rows = None, {}, []
     for n in range(args.rounds):
         pair = {}
-        for name in (["base", "candidate"] if n%2 == 0 else ["candidate", "base"]):
+        names = ["base", "candidate"] if n%2 == 0 else ["candidate", "base"]
+        if args.interleave:
+            interleave(args, names, n)
+        for name in names:
             path = args.output / f"{n}-{name}.json"
-            with path.open("wb") as out:
-                subprocess.run([sys.executable, *sys.argv, "--child", name], stdout=out, check=True)
+            if not args.interleave:
+                with path.open("wb") as out:
+                    subprocess.run([sys.executable, *sys.argv, "--child", name], stdout=out, check=True)
             report = pair[name] = json.loads(path.read_bytes())
             if hashes.setdefault(name, report["dll_sha256"]) != report["dll_sha256"]:
                 raise ValueError("DLL changed")

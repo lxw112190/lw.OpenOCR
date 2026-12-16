@@ -8,8 +8,15 @@ namespace lw::rec {
 void avx_depthwise(const float*,const float*,float*,int,int,int,int,int,int,int);
 void avx_local(const float*,const float*,const float*,float*,int,int,int);
 void avx_attention8(float*,const float*,float*,int,int);
+void avx_pool2_row(float* row,const float* below,int width);
+void avx_sample(const float* top,const float* bottom,float* dst,int pitch,int count,
+                float u,float v,float mask);
 void avx_bn(float*,const float*,const float*,const float*,int,int,bool);
 void avx_head6(const float* const* rows,const float* weights,float* dst);
+// Add an ordered slice of input channels to a packed 1x1 projection.
+// The first slice initializes dst. n is a multiple of 16.
+void avx_project_slice(const float* x,const float* weights,float* dst,
+                       int rows,int channels,int full_k,int offset,int n);
 void avx_sixteen(const float*,const float*,float*,int,int);
 void avx_token(const float*,const float*,float*,int,int);
 void avx_rows(const float*,const float*,float*,int,int,int);
