@@ -1,5 +1,6 @@
 #pragma once
 #include "encoder.h"
+#include <optional>
 namespace lw::gpu {class Graph;}
 #include "lw_openocr.h"
 namespace lw::rec {
@@ -9,14 +10,25 @@ struct Result {
 };
 Result decode(const Vec& logits,const std::vector<std::string>& dictionary);
 class Recognizer {
-    Model model;
+    std::vector<std::string> characters;
+    std::optional<Weights> gpu_weights;
+    std::shared_ptr<CpuPool> pool;
+    std::unique_ptr<PreparedStem> stem;
     std::unique_ptr<Encoder> encoder;
-    int workers;
     bool ar;
 public:
-    explicit Recognizer(const Path& dir,bool tiled=false,int threads=1,bool use_ar=false,bool vulkan=false):
-        model(dir,use_ar),encoder(vulkan?nullptr:std::make_unique<Encoder>(model.weights,tiled || use_ar)),workers(vulkan?1:threads),ar(use_ar) {}
-    const Weights& weights() const{return model.weights;}
+    Recognizer(const Path& dir,CpuPolicy cpu,std::shared_ptr<CpuPool> scheduler,
+               bool use_ar=false,bool vulkan=false):
+        pool(std::move(scheduler)),ar(use_ar) {
+        Model model(dir,use_ar);
+        characters=std::move(model.characters);
+        if(vulkan)gpu_weights.emplace(std::move(model.weights));
+        else{
+            stem=std::make_unique<PreparedStem>(model.weights,cpu);
+            encoder=std::make_unique<Encoder>(model.weights,cpu,pool.get());
+        }
+    }
+    const Weights& weights() const{return gpu_weights.value();}
     gpu::Graph* graph=nullptr;
     std::vector<Result> run(const std::vector<Crop>& images,size_t batch=32,lwocr_timing* timing=nullptr) const;
 };

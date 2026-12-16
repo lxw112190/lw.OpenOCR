@@ -1,3 +1,4 @@
+#include <array>
 #include "tile.h"
 #include "encoder.h"
 #include <algorithm>
@@ -5,13 +6,13 @@
 #include <numeric>
 
 namespace lw::rec {
-Encoder::Encoder(const Weights& weights,bool use_tiles):tiled(use_tiles) {
+Encoder::Encoder(const Weights& weights,CpuPolicy policy,CpuPool* scheduler):cpu(policy),pool(scheduler) {
     auto info=weights.inventory();
     for(const auto& [key,t]:info.at("tensors").items()) {
         if(key.find("model.encoder.pope.")==0) continue;
         auto view=weights.require(key);
         auto values=view.copy_f32();
-        if(tiled && key!="model.decoder.embedding.weight" && (view.shape.size()==2 || key.find(".downsample.conv.weight")!=std::string::npos)){
+        if(cpu.packed() && key!="model.decoder.embedding.weight" && (view.shape.size()==2 || key.find(".downsample.conv.weight")!=std::string::npos)){
             int out=int(view.shape[0]),in=int(values.size()/out);
             int padded=(out+7)&~7;
             Vec packed(padded*in);
@@ -19,7 +20,7 @@ Encoder::Encoder(const Weights& weights,bool use_tiles):tiled(use_tiles) {
                 packed[o/8*8*in+i*8+o%8]=values[o*in+i];
             values.swap(packed);
         }
-        if(tiled && has_avx2() && key.find(".dwconv.weight")!=std::string::npos
+        if(cpu.avx2() && key.find(".dwconv.weight")!=std::string::npos
            && view.shape.size()==4 && view.shape[0]%32==0 && values.size()==49*view.shape[0]){
             size_t c=values.size()/49;
             Vec taps(values.size());
@@ -34,7 +35,7 @@ Encoder::Encoder(const Weights& weights,bool use_tiles):tiled(use_tiles) {
 Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bias) const {
     const auto& weights=param(name+".weight");
     const auto* b=bias ? param(name+".bias").data() : nullptr;
-    if(tiled)return project(x,name,in,out,b);
+    if(cpu.packed())return project(x,name,in,out,b);
     if(x.size()%in || weights.size()!=size_t(in)*out) throw std::logic_error("linear dimensions");
     int rows=int(x.size()/in);
     Vec y(size_t(rows)*out);
@@ -50,32 +51,47 @@ Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bia
     return y;
 }
 
+// Pass dimensions and buffers by value. The tile loop must not reload captured
+// vector metadata every time an out-of-line SIMD kernel writes its output.
+static void project_block(CpuPolicy cpu,const float* x,const float* weights,float* y,
+                          size_t rows,int in,int out,int n,const float* b) {
+    thread_local Vec tail;
+    if(n!=out)tail.resize(8*n);
+    for(size_t i=0;i<rows;){
+        int block=4;
+        float* dst=n==out?y+i*out:tail.data();
+#if defined(_M_X64) || defined(__x86_64__)
+        if(cpu.avx2() && n%16==0 && i<rows/12*12){
+            block=6;
+            avx_sixteen(x+i*in,weights,dst,in,n);
+        }else if(cpu.avx2() && rows-i>=8){
+            block=8;
+            avx_rows(x+i*in,weights,dst,in,n,8);
+        }else
+#endif
+        dot4(cpu,x+i*in,weights,dst,in,n);
+        if(b || n!=out)for(int r=0;r<block;r++)for(int j=0;j<out;j++)
+            y[(i+r)*out+j]=dst[r*n+j]+(b?b[j]:0.f);
+        i+=block;
+    }
+}
+
 Vec Encoder::project(const Vec& x,const std::string& name,int in,int out,const float* b) const {
     const auto& weights=param(name+".weight");
     int n=(out+7)&~7;
     if(x.size()%(4*in) || weights.size()!=size_t(in)*n)throw std::logic_error("tile dimensions "+name);
     size_t rows=x.size()/in;
     Vec y(rows*out);
-    thread_local Vec tail;
-    if(n!=out)tail.resize(8*n);
-    for(size_t i=0;i<rows;){
-        int block=4;
-        float* dst=n==out?y.data()+i*out:tail.data();
-#if defined(_M_X64) || defined(__x86_64__)
-        static const bool fast=has_avx2();
-        if(fast && n%16==0 && i<rows/12*12){
-            block=6;
-            avx_sixteen(x.data()+i*in,weights.data(),dst,in,n);
-        }else if(fast && rows-i>=8){
-            block=8;
-            avx_rows(x.data()+i*in,weights.data(),dst,in,n,8);
-        }else
-#endif
-        dot4(x.data()+i*in,weights.data(),dst,in,n);
-        if(b || n!=out)for(int r=0;r<block;r++)for(int j=0;j<out;j++)
-            y[(i+r)*out+j]=dst[r*n+j]+(b?b[j]:0.f);
-        i+=block;
-    }
+    auto project_rows=[&](size_t begin,size_t end){
+        project_block(cpu,x.data()+begin*in,weights.data(),y.data()+begin*out,end-begin,in,out,n,b);
+    };
+    // Keep 6-row pairs intact. Only the final partition handles the 4/8-row tail.
+    if(pool && pool->available() && rows>=24 && rows*in*n>=2000000){
+        const size_t groups=rows/12;
+        pool->run(int(groups),[&](int lane,int lanes){
+            project_rows(groups*lane/lanes*12,lane+1==lanes?rows:groups*(lane+1)/lanes*12);
+        });
+    }else project_rows(0,rows);
     return y;
 }
 
@@ -101,7 +117,7 @@ void Encoder::local(Vec& x,const std::string& name,int h,int w,int c) const {
     const auto& b=param(name+".dwconv.bias");
     Vec z(x.size());
 #if defined(_M_X64) || defined(__x86_64__)
-    if(tiled && has_avx2() && c%32==0)
+    if(cpu.avx2() && c%32==0)
         avx_local(x.data(),a.data(),b.data(),z.data(),h,w,c);
     else
 #endif
@@ -124,18 +140,18 @@ Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int str
     int oc=c+128;
     Vec z((h/stride)*w*oc);
     // Gather the 3x3 neighborhood in OIHW order for contiguous dot products.
-    Vec patch((tiled?4:1)*c*9);
+    Vec patch((cpu.packed()?4:1)*c*9);
     for(int y=0;y<h;y+=stride) for(int j=0;j<w;++j) {
         int row=y/stride*w+j;
-        int slot=tiled?row%4:0;
+        int slot=cpu.packed()?row%4:0;
         for(int k=0;k<c;++k) for(int t=0;t<9;++t) {
             int r=y+t/3-1, col=j+t%3-1;
             patch[slot*c*9+k*9+t]=(r<0||r>=h||col<0||col>=w)?0:x[(r*w+col)*c+k];
         }
-        if(tiled){
+        if(cpu.packed()){
             if(slot==3){
                 auto dst=z.data()+(row-3)*oc;
-                dot4(patch.data(),a.data(),dst,c*9,oc);
+                dot4(cpu,patch.data(),a.data(),dst,c*9,oc);
                 for(int i=0;i<4*oc;i++)dst[i]+=b[i%oc];
             }
             continue;
@@ -156,9 +172,29 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c) const {
     Vec z=x;
     norm(z,name+".norm1",c);
     auto qkv=linear(z,name+".qkv",c,3*c);
+    // All official shapes fit 160 positions on each axis. The frequencies
+    // repeat across heads and blocks. Keep the scalar path as an oracle.
+    struct Rotation {float cs,sn;};
+    static const auto rotations=[]{
+        std::array<Rotation,160*8> table;
+        for(int pos=0;pos<160;++pos)for(int d=0;d<8;++d){
+            float angle=float(pos)/std::pow(10000.f,float(d)/8);
+            table[pos*8+d]={std::cos(angle),std::sin(angle)};
+        }
+        return table;
+    }();
     for(int i=0;i<n;++i) for(int pair=0;pair<16;++pair) {
-        float angle=float(pair<8?i/w:i%w)/std::pow(10000.f,float(pair%8)/8);
-        float cs=std::cos(angle),sn=std::sin(angle);
+        int pos=pair<8?i/w:i%w;
+        float cs,sn;
+        if(cpu.packed() && pos<160){
+            auto rot=rotations[pos*8+pair%8];
+            cs=rot.cs;
+            sn=rot.sn;
+        }else{
+            float angle=float(pos)/std::pow(10000.f,float(pair%8)/8);
+            cs=std::cos(angle);
+            sn=std::sin(angle);
+        }
         for(int j=0;j<2*c;j+=32) {
             float* p=qkv.data()+i*3*c+j+pair*2;
             float u=p[0],v=p[1];
@@ -167,35 +203,39 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c) const {
         }
     }
 #if defined(_M_X64) || defined(__x86_64__)
-    if(tiled && has_avx2() && n%8==0){
-        // Pack a single head, then reuse it across all query blocks.
-        thread_local Vec scratch;
-        scratch.resize(72*n);
-        float* keys=scratch.data();
-        float* values=keys+32*n;
-        float* dots=values+32*n;
-        float queries[8*32];
-        for(int head=0;head<c;head+=32){
-            for(int j=0;j<n;j++){
-                auto k=qkv.data()+j*3*c+c+head;
-                for(int d=0;d<32;d++)keys[j/8*256+d*8+j%8]=k[d];
-                std::copy_n(k+c,32,values+j*32);
-            }
-            for(int i=0;i<n;i+=8){
-                for(int r=0;r<8;r++)
-                    std::copy_n(qkv.data()+(i+r)*3*c+head,32,queries+r*32);
-                avx_rows(queries,keys,dots,32,n,8);
-                for(int r=0;r<8;r++){
-                    float* row=dots+r*n;
-                    for(int j=0;j<n;j++)row[j]/=std::sqrt(32.f);
-                    float peak=*std::max_element(row,row+n);
-                    double total=0;
-                    for(int j=0;j<n;j++)total+=(row[j]=std::exp(row[j]-peak));
-                    for(int j=0;j<n;j++)row[j]=float(row[j]/total);
-                    avx_values(row,values,z.data()+(i+r)*c+head,n);
+    if(cpu.avx2() && n%8==0){
+        auto heads=[&](int lane,int lanes){
+            // Pack a single head, then reuse it across all query blocks.
+            thread_local Vec scratch;
+            scratch.resize(72*n);
+            float* keys=scratch.data();
+            float* values=keys+32*n;
+            float* dots=values+32*n;
+            float queries[8*32];
+            for(int head=32*lane;head<c;head+=32*lanes){
+                for(int j=0;j<n;j++){
+                    auto k=qkv.data()+j*3*c+c+head;
+                    for(int d=0;d<32;d++)keys[j/8*256+d*8+j%8]=k[d];
+                    std::copy_n(k+c,32,values+j*32);
+                }
+                for(int i=0;i<n;i+=8){
+                    for(int r=0;r<8;r++)
+                        std::copy_n(qkv.data()+(i+r)*3*c+head,32,queries+r*32);
+                    avx_rows(queries,keys,dots,32,n,8);
+                    for(int r=0;r<8;r++){
+                        float* row=dots+r*n;
+                        for(int j=0;j<n;j++)row[j]/=std::sqrt(32.f);
+                        float peak=*std::max_element(row,row+n);
+                        double total=0;
+                        for(int j=0;j<n;j++)total+=(row[j]=std::exp(row[j]-peak));
+                        for(int j=0;j<n;j++)row[j]=float(row[j]/total);
+                        avx_values(row,values,z.data()+(i+r)*c+head,n);
+                    }
                 }
             }
-        }
+        };
+        if(pool && pool->available() && n>=128)pool->run(c/32,heads);
+        else heads(0,1);
     }else
 #endif
     {

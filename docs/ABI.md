@@ -10,7 +10,7 @@ var result = engine.Run(image);
 Console.WriteLine(result.Items[0].Text);
 ```
 
-bgr 是从左上开始逐行排列的 byte[]，stride 为相邻两行间的字节数，必须为正。也可传 Rgb8 或 Gray8。不能传 PNG/JPEG 压缩字节。调用期间不要修改输入。RecognizeBatch 接受 1 至 4096 张单行图片，按 SourceIndex 关联输入。逻辑分组默认 32，微批上限 8，标量执行器每次计算一行。按预处理后的精确尺寸分组，各组独立计算并恢复输入顺序。
+bgr 是从左上开始逐行排列的 byte[]，stride 为相邻两行间的字节数，必须为正。也可传 Rgb8 或 Gray8。不能传 PNG/JPEG 压缩字节。调用期间不要修改输入。RecognizeBatch 接受 1 至 4096 张单行图片，按 SourceIndex 关联输入。逻辑分组默认 32，微批上限 8，每个识别任务仍处理一行。按预处理后的精确尺寸分组，各组独立计算并恢复输入顺序。
 
 C 调用顺序为 lwocr_config_init、设置 model_dir_utf8、lwocr_create、lwocr_run 或 lwocr_recognize_batch、lwocr_result_get、lwocr_result_free、lwocr_destroy。传入正确的 struct_size。视图中的 UTF-8 文本由结果对象持有，释放结果前复制。C# 已完成固定内存和结果复制。错误码非零时立即在当前线程读取 lwocr_last_error。
 
@@ -30,7 +30,19 @@ foreach (var region in page.Items)
 
 OcrMode.Detect 只需要 det 子目录。SDK 会复制 Polygon 和 Quad。整图模式按检测顺序分批裁剪，再按尺寸分组执行 REC 并恢复顺序。单行接口仍默认 OcrMode.Line。
 
-### REC 并行
+### CPU 指令集与并行
+
+CPU FP32 下可通过 `cfg.cpu_isa` 或 C# 的 `OpenOcrOptions.RequestedIsa` 设置执行策略，默认 AUTO。线程上限包含调用者，单行、整图和检测共用同一套策略。多行优先按行并行。只有一个识别任务时，可在较大的矩阵乘法和注意力中分工。逻辑分组不等于将多行合并为一个张量。
+
+| C 配置 | C# 配置 | 行为 |
+| --- | --- | --- |
+| LWOCR_ISA_AUTO | CpuIsa.Auto | x64 优先 AVX2，缺少 AVX2 时可用 SSE2，其他平台回退至标量 |
+| LWOCR_ISA_SCALAR | CpuIsa.Scalar | 跳过手写 SIMD 内核，编译器仍可自动向量化 |
+| LWOCR_ISA_AVX2 | CpuIsa.Avx2 | 硬件或系统不支持时返回 LWOCR_UNSUPPORTED |
+
+`lwocr_get_cpu_isa(ctx, &actual)` 查询实例选择的 CPU 指令集，SSE2 只用于报告。查询 Vulkan 实例返回 LWOCR_UNSUPPORTED。ABI 仍为 1，现有结构体大小不变。C# 使用 `engine.GetCpuIsa()`，旧 DLL 缺少查询函数或使用 Vulkan 时返回 null。需要精确指定执行路径时请配套使用新版 DLL。CPU 执行特定算子时可使用其标量实现。
+
+### 计时口径
 
 同一调用内设置 lwocr_config.threads 或 OpenOcrOptions.Threads（1–8，默认 1）。识别任务共享只读权重，按原输入顺序返回。DET 在同一线程预算内按空间区域并行，检测结束后再执行 REC。各 REC 阶段时间为线程用时之和，可能超过 TotalMs，端到端比较使用 TotalMs。
 

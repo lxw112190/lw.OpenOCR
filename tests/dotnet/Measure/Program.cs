@@ -44,7 +44,7 @@ object Stats(IEnumerable<double> values){
     return new {mean=a.Average(),median=(a[(count-1)/2]+a[count/2])/2,p95=a[(int)Math.Ceiling(.95*count)-1]};
 }
 var report=new {schema=1,mode=args[0],cpu=Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER"),
-    os=Environment.OSVersion.ToString(),runtime=Environment.Version.ToString(),backend="cpu-scalar-fp32",
+    os=Environment.OSVersion.ToString(),runtime=Environment.Version.ToString(),backend="cpu-auto-fp32",actualIsa=engine.GetCpuIsa()?.ToString(),
     dllSha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,"lw_openocr.dll")))),
     sampleSha256=Convert.ToHexString(SHA256.HashData(sample)),warmup=5,count,threads=1,logicalBatch=1,microBatch=1,
     before,loaded,model_load_ms=load,snapshots,expected,wall_ms=Stats(rows.Select(r=>r.wall)),

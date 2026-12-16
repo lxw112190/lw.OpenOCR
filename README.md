@@ -25,7 +25,7 @@ Use the wheel to zoom, drag to pan and double-click to fit. Studio accepts files
 | Single line · 单行识别 | `rec_ctc` or `rec_ar` | Text and recognition score for a cropped line |
 
 - **CTC** predicts characters in parallel. **AR** generates them sequentially. Each recognizer uses its own weights. Switch decoders to compare results on the same image.
-- **CPU** selects AVX2 matrix kernels when supported. Studio allows 1–8 workers for full pages and detection, with a default of up to four. A single line uses one task. Compare wall time using `TotalMs` because cumulative worker time can exceed it.
+- **CPU** selects AVX2 matrix kernels when supported. Studio allows 1–8 CPU threads in all modes and defaults to up to four. Multiple lines share a worker pool. For a single line, larger matrix projections and attention heads can run in parallel. Compare wall time using `TotalMs` because cumulative worker time can exceed it.
 - **Vulkan** requires a GPU-enabled build and a compatible Vulkan 1.1 driver. Choose automatic device selection or a specific adapter. Changing modes or devices keeps the current image and loads the required models on the next run.
 
 ## Integrate the engine

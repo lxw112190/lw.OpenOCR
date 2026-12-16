@@ -1,6 +1,7 @@
-param([string]$Model,[string]$TestImage,[switch]$IncludeModels)
+param([string]$Model,[string]$TestImage,[switch]$IncludeModels,[string]$NativeDir='build/win-x64/Release')
 $ErrorActionPreference='Stop'
 Set-Location (Split-Path $PSScriptRoot)
+$NativeDir=(Resolve-Path -LiteralPath $NativeDir).Path
 function Check-Exit { if($LASTEXITCODE -ne 0){ throw "Command failed ($LASTEXITCODE)" } }
 $tag="lw.OpenOCR-win-x64-net48-$(Get-Date -Format yyyyMMdd-HHmmss)"
 if($IncludeModels -and !$Model){throw "Supply -Model for the evaluation package"}
@@ -8,9 +9,9 @@ if($IncludeModels){$tag+="-evaluation"}
 $root=Join-Path (Get-Location) "artifacts/$tag"
 if(($TestImage -and !$Model) -or ($Model -and !$IncludeModels -and !$TestImage)){throw "Supply both Model and TestImage for smoke"}
 New-Item -ItemType Directory "$root/sdk","$root/licenses" | Out-Null
-dotnet publish src/dotnet/lw.OpenOCR.WinForms -c Release -f net48 -p:DebugType=None -o "$root/app"
+dotnet publish src/dotnet/lw.OpenOCR.WinForms -c Release -f net48 -p:DebugType=None "-p:NativeDir=$NativeDir" -o "$root/app"
 Check-Exit
-Copy-Item include/lw_openocr.h,build/win-x64/Release/lw_openocr.lib,build/win-x64/Release/lw_openocr_cli.exe,"$root/app/lw_openocr.dll","$root/app/lw.OpenOCR.NET.dll" "$root/sdk"
+Copy-Item include/lw_openocr.h,"$NativeDir/lw_openocr.lib","$NativeDir/lw_openocr_cli.exe","$root/app/lw_openocr.dll","$root/app/lw.OpenOCR.NET.dll" "$root/sdk"
 foreach($binary in 'app/lw.OpenOCR.WinForms.exe','app/lw_openocr.dll','sdk/lw_openocr.dll','sdk/lw_openocr_cli.exe'){
     $reader=[IO.BinaryReader]::new([IO.File]::OpenRead("$root/$binary"))
     try {

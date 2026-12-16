@@ -23,7 +23,7 @@ sealed partial class MainForm {
         }
         modes.SelectedIndex=0;
         threads.SelectedIndex=2;
-        if(!threads.Enabled || WorkerCount!=1 || !scope.Visible)throw new Exception("Line thread limit");
+        if(!threads.Enabled || WorkerCount!=3 || !scope.Visible)throw new Exception("Line thread limit");
         modes.SelectedIndex=1;
         if(WorkerCount!=3 || decoder.Visible || run.Text!="开始检测" || !threads.Enabled || busy)
             throw new Exception("Detection settings");
@@ -60,8 +60,12 @@ sealed partial class MainForm {
             if(result==null || text.Text!=ImageLoader.SampleText)
                 throw new Exception($"Sample failed {text.Text} {state.Text}");
             threads.SelectedIndex=5;
-            if(!engine.Ready || result==null || WorkerCount!=1 || !saveText.Enabled || !saveJson.Enabled)
-                throw new Exception("Line result discarded for an unrelated thread setting");
+            if(engine.Ready || result!=null || WorkerCount!=6)
+                throw new Exception("Stale line context after thread change");
+            await LoadModel(model);
+            await Execute();
+            if(!engine.Ready || result==null || text.Text!=ImageLoader.SampleText || !saveText.Enabled || !saveJson.Enabled)
+                throw new Exception("Line recognition failed after thread change");
             if(actions.Controls.Cast<Control>().Any(c=>Math.Abs(c.Top+c.Height/2-stop.Top-stop.Height/2)>1))
                 throw new Exception("Toolbar misaligned "+actions.Width+" "+string.Join(" ",actions.Controls.Cast<Control>().Select(c=>c.Bounds)));
             foreach(Control button in actions.Controls)

@@ -1,4 +1,6 @@
 #include "decode.h"
+#include <atomic>
+#include <stdexcept>
 #include <fstream>
 #include <iostream>
 using namespace lw::rec;
@@ -9,7 +11,42 @@ static void save(std::string name,const std::vector<float>& data) {
     out.write(reinterpret_cast<const char*>(data.data()),data.size()*sizeof(float));
 }
 
+static_assert(!lw::select_cpu(LWOCR_ISA_AVX2,{true,false}).supported());
+static_assert(lw::select_cpu(LWOCR_ISA_AUTO,{true,false}).isa==LWOCR_ISA_SSE2);
+static_assert(!lw::select_cpu(LWOCR_ISA_AUTO,{false,false}).packed());
+static_assert(!lw::select_cpu(LWOCR_ISA_SCALAR,{true,true}).packed());
+static_assert(lw::select_cpu(LWOCR_ISA_AUTO,{true,true}).avx2());
+
+static bool check_pool() {
+    for(int size:{1,2,4,8}){
+        lw::CpuPool pool(size);
+        std::atomic<int> calls{0};
+        for(int round=0;round<100;round++){
+            calls=0;
+            int count=round%11;
+            pool.run(count,[&](int lane,int lanes){
+                if(lanes!=std::min(size,count) || lane>=lanes)throw std::logic_error("lane");
+                if(lanes>1)pool.run(8,[&](int,int n){
+                    if(n!=1)throw std::logic_error("nested pool");
+                });
+                ++calls;
+            });
+            if(calls!=std::min(size,count))return false;
+        }
+        calls=0;
+        try {
+            pool.run(size,[&](int lane,int){++calls;if(lane==size-1)throw std::runtime_error("lane");});
+            return false;
+        }catch(const std::runtime_error&){}
+        if(calls!=size)return false;
+        pool.run(size,[&](int,int){++calls;});
+        if(calls!=2*size)return false;
+    }
+    return true;
+}
+
 int main(int argc,char** argv) {
+    if(argc==1 && !check_pool())return 23;
     uint8_t pixels[64]={255,0,0,255,0,0,0,0,255,0,0,255,0,0};
     Crop c{pixels,14,8,2,2,Format::RGB};
     auto rgb=preprocess(c);
@@ -32,7 +69,7 @@ int main(int argc,char** argv) {
     if(argc==1) return 0;
     if(argc==3 && std::string(argv[2])=="--ar"){
         lw::Model ar(lw::Path(argv[1])/"rec_ar",true);
-        Encoder enc(ar.weights,true);
+        Encoder enc(ar.weights,lw::auto_cpu());
         int h,w;
         if(!(std::cin>>h>>w) || h<=0 || w<=0 || h>4096 || w>4096)return 12;
         std::vector<uint8_t> bytes(3*h*w);

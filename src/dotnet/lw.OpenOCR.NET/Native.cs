@@ -74,6 +74,7 @@ internal static class Native {
         public uint Size, Reserved;
         public double Preprocess, Detection, Crop, Encoder, Head, Decode, Total;
     }
+    [DllImport(Lib,CallingConvention=C)] internal static extern int lwocr_get_cpu_isa(ContextHandle ctx,out int actual);
     [DllImport(Lib,CallingConvention=C)] internal static extern uint lwocr_get_abi_version();
     [DllImport(Lib,CallingConvention=C)] internal static extern int lwocr_config_init(out Config c,uint size);
     [DllImport(Lib,CallingConvention=C)] internal static extern int lwocr_create(in Config c,out ContextHandle ctx);

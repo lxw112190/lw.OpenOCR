@@ -5,6 +5,7 @@ namespace lw.OpenOCR.WinForms;
 sealed class EngineService : IDisposable {
     OpenOcrEngine? active;
     public (int Index,string Name,ulong Dispatches) Info=>active?.GetBackendInfo()??(-1,"CPU",0);
+    public string CpuLabel=>active?.GetCpuIsa() is {} isa ? "CPU · "+isa.ToString().ToUpperInvariant() : "CPU · ISA 未知";
     public bool Ready => active!=null;
     public async Task<bool> LoadAsync(string path, Func<bool> cancelled,OcrMode mode,int threads,OcrBackend backend,int device) {
         var next=await Task.Run(()=>new OpenOcrEngine(new(path){Mode=mode,Threads=threads,Backend=backend,DeviceIndex=device}));

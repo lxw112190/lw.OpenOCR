@@ -91,7 +91,7 @@ Image read_image(const lw::Path& file,const std::string* digest=nullptr) {
 
 lw::Json recognize(const lw::Path& dir,const lw::Path& file,bool ar,bool vulkan) {
     auto image=read_image(file);
-    lw::rec::Recognizer engine(dir,ar,1,ar,vulkan);
+    lw::rec::Recognizer engine(dir,lw::auto_cpu(),std::make_shared<lw::CpuPool>(1),ar,vulkan);
 #ifdef LWOCR_ENABLE_VULKAN
     std::unique_ptr<lw::gpu::Graph> graph;
     if(vulkan){
@@ -100,17 +100,18 @@ lw::Json recognize(const lw::Path& dir,const lw::Path& file,bool ar,bool vulkan)
     }
 #endif
     auto result=engine.run({image.view()});
-    return {{"text",result[0].text},{"score",result[0].score},{"backend",vulkan?"vulkan-fp32":ar?"cpu-ar":"cpu-scalar"}};
+    return {{"text",result[0].text},{"score",result[0].score},{"backend",vulkan?"vulkan-fp32":ar?"cpu-ar":"cpu-auto"}};
 }
 lw::Json page(const lw::Path& dir,const lw::Path& file,bool full,int workers,bool ar,bool vulkan){
     auto image=read_image(file);
-    lw::det::Detector engine(dir/"det",workers);
+    auto pool=std::make_shared<lw::CpuPool>(vulkan?1:workers);
+    lw::det::Detector engine(dir/"det",pool,vulkan?lw::CpuPolicy{LWOCR_ISA_AUTO}:lw::auto_cpu());
     std::unique_ptr<lw::rec::Recognizer> reader;
-    if(full)reader=std::make_unique<lw::rec::Recognizer>(dir/(ar?"rec_ar":"rec_ctc"),true,workers,ar,vulkan);
+    if(full)reader=std::make_unique<lw::rec::Recognizer>(dir/(ar?"rec_ar":"rec_ctc"),lw::auto_cpu(),pool,ar,vulkan);
 #ifdef LWOCR_ENABLE_VULKAN
     std::unique_ptr<lw::gpu::Graph> graph;
     if(vulkan){
-        graph=std::make_unique<lw::gpu::Graph>(-1,0,&engine.weights,reader?&reader->weights():nullptr);
+        graph=std::make_unique<lw::gpu::Graph>(-1,0,&engine.gpu_weights.value(),reader?&reader->weights():nullptr);
         engine.graph=graph.get();
         if(reader)reader->graph=graph.get();
     }
@@ -188,7 +189,7 @@ void benchmark(const lw::Path& dir,const lw::Path& manifest,int warmup,int itera
     }
     double input_ms=elapsed(start);
     start=Clock::now();
-    lw::rec::Recognizer engine(dir);
+    lw::rec::Recognizer engine(dir,lw::CpuPolicy{},std::make_shared<lw::CpuPool>(1));
     double load_ms=elapsed(start);
     lw::Json first,raw=lw::Json::array();
     std::vector<double> times;

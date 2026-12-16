@@ -1,4 +1,3 @@
-#include <future>
 #include "tile.h"
 #include "det.h"
 #ifdef LWOCR_ENABLE_VULKAN
@@ -13,7 +12,9 @@
 
 
 namespace lw::det {
-Detector::Detector(const Path& dir,int threads):weights(dir/"model.safetensors"),workers(threads){
+Detector::Detector(const Path& dir,std::shared_ptr<CpuPool> scheduler,CpuPolicy policy)
+    :pool(std::move(scheduler)),cpu(policy){
+    Weights weights(dir/"model.safetensors");
     auto schema=Json::parse(det_schema);
     if(std::filesystem::file_size(dir/"config.json")>65536 ||
        Json::parse(std::ifstream(dir/"config.json"))!=schema.at("config"))
@@ -22,6 +23,38 @@ Detector::Detector(const Path& dir,int threads):weights(dir/"model.safetensors")
         auto v=weights.require(name);
         if(v.shape!=t[1].get<std::vector<size_t>>() || v.f32!=(t[0]=="F32"))
             throw std::runtime_error("wrong detector tensor "+name);
+        if(name=="basis"){basis=v.copy_f32();continue;}
+        if(!cpu.supported() || !v.f32 || name.compare(0,6,"model.")!=0)continue;
+        auto key=name.substr(6);
+        auto a=v.copy_f32();
+        if(v.shape.size()!=4){
+            params.emplace(key,std::move(a));
+            continue;
+        }
+        int oc=int(v.shape[0]),ic=int(v.shape[1]),k=int(v.shape[2]);
+        if(v.shape[2]!=v.shape[3])throw std::runtime_error("non-square DET kernel");
+        Filter filter{oc,ic,k,{}};
+        if(ic==1){
+            if(cpu.avx2() && oc%32==0){
+                filter.values.resize(a.size());
+                for(int i=0;i<k*k;i++)for(int ch=0;ch<oc;ch++)
+                    filter.values[i*oc+ch]=a[ch*k*k+i];
+            }else filter.values.swap(a);
+        }else{
+            // Pack outputs in groups of eight, reducing KY/KX/IC in NHWC order.
+            int m=k*k*ic;
+            filter.values.resize(((oc+7)&~7)*m);
+            for(int o=0;o<oc;o++)for(int i=0;i<m;i++)
+                filter.values[o/8*8*m+i*8+o%8]=a[(o*ic+i%ic)*k*k+i/ic];
+        }
+        filters.emplace(key,std::move(filter));
+    }
+    if(!cpu.supported())gpu_weights.emplace(std::move(weights));
+    for(auto& [key,var]:params){
+        const std::string suffix=".running_var";
+        if(key.size()<=suffix.size() || key.compare(key.size()-suffix.size(),suffix.size(),suffix))continue;
+        auto& scale=params.at(key.substr(0,key.size()-suffix.size())+".weight");
+        for(size_t i=0;i<scale.size();i++)scale[i]/=std::sqrt(var.at(i)+1e-5f);
     }
 }
 namespace {
@@ -122,34 +155,26 @@ void sample_group(const T& t,float y,float x,float mask,int start,int count,floa
     }
 }
 struct Net {
-    const Weights& weights;
-    int workers;
-    // Each task owns complete output tiles. Finish before the next layer.
-    template<class F> void ranges(int count,F fn)const{
-        int parts=std::min(workers,count);
-        if(parts<=1){fn(0,count);return;}
-        std::vector<std::future<void>> tasks;
-        for(int i=1;i<parts;i++)
-            tasks.emplace_back(std::async(std::launch::async,fn,count*i/parts,count*(i+1)/parts));
-        fn(0,count/parts);
-        for(auto& task:tasks)task.get();
+    const Detector& det;
+    CpuPolicy cpu;
+    template<class F> void ranges(int count,F fn) const {
+        det.pool->run(count,[&](int lane,int lanes){
+            fn(count*lane/lanes,count*(lane+1)/lanes);
+        });
     }
-    V get(const S& key)const{return weights.require("model."+key).copy_f32();}
+    const V& get(const S& key)const{return det.params.at(key);}
     T conv(const T& x,const S& name,int stride=1,const T* offset=nullptr,
            const std::vector<const T*>* sources=nullptr)const{
-        auto v=weights.require("model."+name+".weight");
-        int oc=int(v.shape[0]),ic=int(v.shape[1]),k=int(v.shape[2]),pad=(k-1)/2;
-        V a=v.copy_f32();
+        const auto& filter=det.filters.at(name+".weight");
+        int oc=filter.oc,ic=filter.ic,k=filter.k,pad=(k-1)/2;
+        const auto& a=filter.values;
         T out(x.n/stride,oc);
         if(ic==1){
             if(oc!=x.c)throw std::runtime_error("depthwise");
 #if defined(_M_X64) || defined(__x86_64__)
-            if(oc%32==0 && rec::has_avx2()){
-                V taps(a.size());
-                for(int i=0;i<k*k;i++)for(int ch=0;ch<oc;ch++)
-                    taps[i*oc+ch]=a[ch*k*k+i];
+            if(oc%32==0 && cpu.avx2()){
                 ranges(out.n,[&](int begin,int end){
-                    rec::avx_depthwise(x.a.data(),taps.data(),out.a.data(),x.n,out.n,
+                    rec::avx_depthwise(x.a.data(),a.data(),out.a.data(),x.n,out.n,
                                        oc,k,stride,begin,end);
                 });
                 return out;
@@ -174,10 +199,8 @@ struct Net {
         }
         if(ic!=input_channels)throw std::runtime_error(name);
         int m=k*k*ic,n=(oc+7)&~7;
-        V pack(n*m);
-        for(int o=0;o<oc;o++)for(int i=0;i<m;i++)
-            pack[o/8*8*m+i*8+o%8]=a[(o*ic+i%ic)*k*k+i/ic];
-        static const bool wide=rec::has_avx2();
+        const auto& pack=a;
+        const bool wide=cpu.avx2();
         int tile=wide && (out.n*out.n)%8==0?8:4;
         ranges(out.n*out.n/tile,[&](int begin,int end){
         const bool direct=k==1 && !sources && stride==1;
@@ -217,7 +240,7 @@ struct Net {
             else if(rows==8)rec::avx_rows(input,pack.data(),output,m,n,8);
             else
 #endif
-            rec::dot4(input,pack.data(),output,m,n);
+            rec::dot4(cpu,input,pack.data(),output,m,n);
             if(n!=oc)for(int l=0;l<rows;l++)std::copy_n(&dst[l*n],oc,&out.a[(r+l)*oc]);
             r+=rows;
         }
@@ -225,8 +248,9 @@ struct Net {
         return out;
     }
     T bn(T x,const S& name,bool relu=true)const{
-        auto m=get(name+".running_mean"),v=get(name+".running_var"),a=get(name+".weight"),b=get(name+".bias");
-        for(int i=0;i<x.c;i++)a[i]/=std::sqrt(v[i]+1e-5f);
+        const auto& m=get(name+".running_mean");
+        const auto& a=get(name+".weight");
+        const auto& b=get(name+".bias");
         ranges(x.n,[&](int begin,int end){
           for(int i=begin*x.n*x.c;i<end*x.n*x.c;i+=x.c)for(int c=0;c<x.c;c++){
             float z=(x.a[i+c]-m[c])*a[c]+b[c];
@@ -240,7 +264,7 @@ struct Net {
     }
     T bias(const T& x,const S& name,bool relu=false)const{
         auto z=conv(x,name);
-        auto b=get(name+".bias");
+        const auto& b=get(name+".bias");
         ranges(z.n,[&](int begin,int end){
             for(int i=begin*z.n*z.c;i<end*z.n*z.c;i+=z.c)for(int c=0;c<z.c;c++){
                 float t=z.a[i+c]+b[c];
@@ -312,12 +336,10 @@ struct Net {
         constexpr int side=400,channels=256,oc=32,k=9*channels;
         constexpr int pitch=(side+2)*channels;
         const S name="bbox_head.cls_convs.0.conv";
-        auto weights=get(name+".weight"),biases=get(name+".bias");
-        if(x.n!=100 || x.c!=channels || weights.size()!=oc*k || biases.size()!=oc)
+        const auto& packed=det.filters.at(name+".weight").values;
+        const auto& biases=get(name+".bias");
+        if(x.n!=100 || x.c!=channels || packed.size()!=oc*k || biases.size()!=oc)
             throw std::logic_error("unexpected DET head shape");
-        V packed(oc*k);
-        for(int o=0;o<oc;o++)for(int i=0;i<k;i++)
-            packed[o/8*8*k+i*8+o%8]=weights[(o*channels+i%channels)*9+i/channels];
         T out(side,oc);
         ranges(side,[&](int begin,int end){
             // Per-worker halo and three rotating rows, including zero side borders.
@@ -348,7 +370,7 @@ struct Net {
                 auto dst=out.a.data()+y*side*oc;
                 int j=0;
 #if defined(_M_X64) || defined(__x86_64__)
-                static const bool wide=rec::has_avx2();
+                const bool wide=cpu.avx2();
                 if(wide)for(;j+6<=side;j+=6){
                     const float* inputs[]={rows[0]+j*channels,rows[1]+j*channels,rows[2]+j*channels};
                     rec::avx_head6(inputs,packed.data(),dst+j*oc);
@@ -357,7 +379,7 @@ struct Net {
                 for(;j<side;j+=4){
                     for(int r=0;r<4;r++)for(int t=0;t<3;t++)
                         std::copy_n(rows[t]+(j+r)*channels,3*channels,patch.data()+r*k+t*3*channels);
-                    rec::dot4(patch.data(),packed.data(),dst+j*oc,k,oc);
+                    rec::dot4(cpu,patch.data(),packed.data(),dst+j*oc,k,oc);
                 }
                 for(int i=0;i<side*oc;i++)dst[i]=std::max(dst[i]+biases[i%oc],0.f);
                 std::rotate(rows,rows+1,rows+3);
@@ -398,13 +420,12 @@ std::vector<Region> Detector::detect(const rec::Crop& img)const{
     }else
 #endif
     {
-        Net net{weights,workers};
+        Net net{*this,cpu};
         auto t=net.forward(prepare(img,h,w));
         a=net.bias(t,"bbox_head.out_conv_cls_dense");
         b=net.bias(t,"bbox_head.out_conv_cls_sparse");
         coeff=net.bias(t,"bbox_head.out_conv_reg_sparse");
     }
-    auto basis=weights.require("basis").copy_f32();
     std::vector<std::pair<float,int>> candidates;
     for(int y=0;y*4<h;y++)for(int x=0;x*4<w;x++){
         int i=y*400+x;

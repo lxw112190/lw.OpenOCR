@@ -20,14 +20,16 @@ struct lwocr_context {
     std::unique_ptr<lw::gpu::Graph> graph;
 #endif
     int batch;
-    lwocr_context(const lw::Path& dir,int b,int mode,int threads,const lwocr_config& cfg):batch(b) {
+    const lw::CpuPolicy cpu;
+    lwocr_context(const lw::Path& dir,int b,int mode,int threads,const lwocr_config& cfg,lw::CpuPolicy policy):batch(b),cpu(policy) {
         const bool vulkan=cfg.backend==LWOCR_VULKAN;
-        if(is_page(mode))det=std::make_unique<lw::det::Detector>(dir/"det",threads);
-        if(mode!=LWOCR_DET_ONLY)rec=std::make_unique<lw::rec::Recognizer>(dir/rec_dir(mode),is_page(mode),threads,is_ar(mode),vulkan);
+        auto pool=std::make_shared<lw::CpuPool>(vulkan?1:threads);
+        if(is_page(mode))det=std::make_unique<lw::det::Detector>(dir/"det",pool,cpu);
+        if(mode!=LWOCR_DET_ONLY)rec=std::make_unique<lw::rec::Recognizer>(dir/rec_dir(mode),cpu,pool,is_ar(mode),vulkan);
 #ifdef LWOCR_ENABLE_VULKAN
         if(vulkan){
             graph=std::make_unique<lw::gpu::Graph>(cfg.device_index,cfg.max_workspace_bytes,
-                det?&det->weights:nullptr,rec?&rec->weights():nullptr);
+                det?&det->gpu_weights.value():nullptr,rec?&rec->weights():nullptr);
             if(det)det->graph=graph.get();
             if(rec)rec->graph=graph.get();
         }
@@ -76,6 +78,12 @@ int32_t LWOCR_CALL lwocr_vulkan_devices(lwocr_device* devices,uint32_t capacity,
     return LWOCR_OK;
 #endif
 }
+int32_t LWOCR_CALL lwocr_get_cpu_isa(const lwocr_context* ctx,int32_t* actual){
+    if(!ctx || !actual)return fail(LWOCR_INVALID_ARGUMENT,"invalid ISA query");
+    if(!ctx->cpu.supported())return fail(LWOCR_UNSUPPORTED,"not a CPU context");
+    *actual=ctx->cpu.isa;
+    return LWOCR_OK;
+}
 int32_t LWOCR_CALL lwocr_backend_info(lwocr_context* ctx,lwocr_device* device,uint64_t* dispatches){
     if(!ctx || !device || !dispatches)return fail(LWOCR_INVALID_ARGUMENT,"invalid backend query");
     return guard([&]()->int32_t{
@@ -111,9 +119,12 @@ int32_t LWOCR_CALL lwocr_create(const lwocr_config* cfg,lwocr_context** out) {
 #ifdef LWOCR_ENABLE_VULKAN
     valid|=cfg->backend==LWOCR_VULKAN && cfg->device_index>=-1 && cfg->cpu_isa==LWOCR_ISA_AUTO;
 #endif
+    const auto cpu=cfg->backend==LWOCR_CPU ? lw::select_cpu(cfg->cpu_isa,lw::cpu_features())
+                                           : lw::CpuPolicy{LWOCR_ISA_AUTO};
+    if(cfg->backend==LWOCR_CPU && !cpu.supported())
+        return fail(LWOCR_UNSUPPORTED,"requested CPU ISA unavailable");
     if(!valid || (cfg->mode<LWOCR_REC_CTC || cfg->mode>LWOCR_FULL_AR) || cfg->precision!=LWOCR_FP32 ||
-       cfg->threads>8 ||
-       (cfg->cpu_isa!=LWOCR_ISA_AUTO && cfg->cpu_isa!=LWOCR_ISA_SCALAR))
+       cfg->threads>8)
         return fail(LWOCR_UNSUPPORTED,"unsupported backend or options (requires FP32, 1-8 threads; Vulkan requires a GPU build)");
     return guard([&]() -> int32_t {
         auto dir=lw::Path(std::filesystem::u8path(cfg->model_dir_utf8));
@@ -123,7 +134,7 @@ int32_t LWOCR_CALL lwocr_create(const lwocr_config* cfg,lwocr_context** out) {
         if(cfg->mode!=LWOCR_DET_ONLY)
         for(auto name:{"config.json","characters.json","model.safetensors"})
             if(!std::filesystem::is_regular_file(dir/rec_dir(cfg->mode)/name)) return fail(LWOCR_IO_ERROR,name);
-        *out=new lwocr_context(dir,cfg->logical_batch,cfg->mode,cfg->threads,*cfg);
+        *out=new lwocr_context(dir,cfg->logical_batch,cfg->mode,cfg->threads,*cfg,cpu);
         return LWOCR_OK;
     },LWOCR_BAD_MODEL);
 }

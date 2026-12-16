@@ -11,7 +11,7 @@ int main(int argc,char** argv) {
     bool compare=argc==3;
     bool ar=compare && std::string(argv[2])=="ar";
     if(compare && !ar && std::string(argv[2])!="ctc")return 1;
-    lw::rec::Recognizer engine(argv[1],compare,compare?8:1,ar,vulkan);
+    lw::rec::Recognizer engine(argv[1],compare?lw::auto_cpu():lw::CpuPolicy{},std::make_shared<lw::CpuPool>(compare && !vulkan?8:1),ar,vulkan);
 #ifdef LWOCR_ENABLE_VULKAN
     std::unique_ptr<lw::gpu::Graph> graph;
     if(vulkan){

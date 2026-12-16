@@ -31,7 +31,7 @@ sealed partial class MainForm : Form {
     readonly Label scope=Caption("");
     static Label Caption(string title)=>new(){Text=title,AutoSize=true,Anchor=AnchorStyles.Left,
         ForeColor=Color.FromArgb(54,78,104),UseMnemonic=false};
-    int WorkerCount=>IsLine || OnGpu?1:threads.SelectedIndex+1;
+    int WorkerCount=>OnGpu?1:threads.SelectedIndex+1;
     readonly ImageViewer viewer=new();
     readonly Label state=new(){Dock=DockStyle.Fill,AutoEllipsis=true,TextAlign=ContentAlignment.MiddleLeft,
         UseMnemonic=false,ForeColor=Color.FromArgb(25,68,108)};
@@ -84,7 +84,7 @@ sealed partial class MainForm : Form {
         threads.Enabled=!busy && !OnGpu;
         decoder.Visible=decodeLabel.Visible=!DetectOnly;
         decoder.Enabled=!busy && !DetectOnly;
-        scope.Text=OnGpu?"GPU 推理不使用 CPU 线程设置":IsLine?"单行使用 1 线程，所选上限用于整图和检测":"";
+        scope.Text=OnGpu?"GPU 推理不使用 CPU 线程设置":IsLine?"单行识别按计算量分配线程":"";
         scope.Visible=scope.Text.Length>0;
         viewer.SingleLine=IsLine;
         foreach(Control c in actions.Controls)if(c!=stop)c.Enabled=!busy;
@@ -152,9 +152,8 @@ sealed partial class MainForm : Form {
         threads.SelectedIndex=Math.Min(4,Environment.ProcessorCount)-1;
         threads.SelectedIndexChanged+=(_,_)=>{
             if(OnGpu || busy)return;
-            if(!IsLine)ConfigurationChanged();
-            state.Text=IsLine?$"已为整图和检测选择 {threads.SelectedItem} 线程，当前单行使用 1 线程":
-                $"CPU 最多使用 {WorkerCount} 线程   ·   {ImageHint()}";
+            ConfigurationChanged();
+            state.Text=$"CPU 最多使用 {WorkerCount} 线程   ·   {ImageHint()}";
         };
         modes.Items.AddRange(["单行识别","仅检测","整图识别"]);
         modes.SelectedIndex=2;
@@ -164,7 +163,7 @@ sealed partial class MainForm : Form {
         backend.SelectedIndex=0;
         backend.DropDown+=(_,_)=>DiscoverDevices();
         foreach(var box in new[]{backend,modes,decoder})box.SelectedIndexChanged+=(_,_)=>ConfigurationChanged();
-        tips.SetToolTip(threads,"整图识别和仅检测的 CPU 工作线程上限。单行图片只分配一个识别任务。");
+        tips.SetToolTip(threads,"CPU 线程上限。整图可并行处理多行，单行可并行计算较大的矩阵。");
         tips.SetToolTip(modes,"整图识别自动定位文字。仅检测输出区域和分数。单行识别适用于已裁剪的一行文字。");
         tips.SetToolTip(decoder,"CTC 并行预测字符，AR 逐个生成字符。两者使用不同的识别模型。");
         var header=new TableLayoutPanel{Dock=DockStyle.Fill,RowCount=1,ColumnCount=8,Margin=new Padding(0,0,0,6)};
@@ -389,7 +388,7 @@ sealed partial class MainForm : Form {
             IsLine?$"识别分数 {value.Items[0].RecScore:P2}":$"识别完成   ·   {count} 个文字区域";
         tabs.SelectedTab=DetectOnly?detailsTab:textTab;
         var t=value.Timing;
-        string device=OnGpu?$"Vulkan · {engine.Info.Name}":$"CPU · {WorkerCount} 线程";
+        string device=OnGpu?$"Vulkan · {engine.Info.Name}":$"{engine.CpuLabel} · 最多 {WorkerCount} 线程";
         string stages=IsLine?"":$"    检测 {t.DetectionMs:F1}";
         if(!DetectOnly) {
             if(!IsLine)stages+=$"    裁剪 {t.CropMs:F1}";

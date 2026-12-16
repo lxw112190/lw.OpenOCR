@@ -35,7 +35,7 @@ enum { LWOCR_REC_CTC=1, LWOCR_DET_ONLY=2, LWOCR_FULL_CTC=3,
 enum { LWOCR_BGR8=1, LWOCR_RGB8=2, LWOCR_GRAY8=3 };
 enum { LWOCR_FP32=0, LWOCR_FP16=1 };
 enum { LWOCR_ISA_AUTO=0, LWOCR_ISA_SCALAR=1, LWOCR_ISA_AVX2=2,
-       LWOCR_ISA_AVX512=3 };
+       LWOCR_ISA_AVX512=3, LWOCR_ISA_SSE2=4 /* query only */ };
 
 typedef struct {
     uint32_t struct_size;
@@ -79,6 +79,8 @@ typedef struct {
 typedef struct {int32_t index; char name[256];} lwocr_device;
 LWOCR_API int32_t LWOCR_CALL lwocr_vulkan_devices(lwocr_device* devices,uint32_t capacity,uint32_t* count);
 LWOCR_API int32_t LWOCR_CALL lwocr_backend_info(lwocr_context* ctx,lwocr_device* device,uint64_t* dispatches);
+/* Actual CPU kernel policy, independent of image mode. Unsupported for GPU contexts. */
+LWOCR_API int32_t LWOCR_CALL lwocr_get_cpu_isa(const lwocr_context* ctx,int32_t* actual_isa);
 LWOCR_API uint32_t LWOCR_CALL lwocr_get_abi_version(void);
 LWOCR_API int32_t LWOCR_CALL lwocr_config_init(lwocr_config* cfg, uint32_t size);
 LWOCR_API int32_t LWOCR_CALL lwocr_create(const lwocr_config* cfg, lwocr_context** out);

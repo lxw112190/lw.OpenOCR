@@ -1,5 +1,6 @@
 #pragma once
 #include "rec.h"
+#include "../core/cpu_pool.h"
 #include <functional>
 #include <chrono>
 #include <unordered_map>
@@ -7,7 +8,8 @@ namespace lw::rec {
 using Vec = std::vector<float>;
 using Trace = std::function<void(const std::string&, const Vec&)>;
 class Encoder {
-    bool tiled;
+    const CpuPolicy cpu;
+    CpuPool* pool;
     std::unordered_map<std::string,Vec> params;
     Vec project(const Vec&,const std::string&,int,int,const float*) const;
     const Vec& param(const std::string& key) const { return params.at("model."+key); }
@@ -19,7 +21,7 @@ class Encoder {
 public:
     struct Generation { std::vector<size_t> ids; Vec probabilities; };
     Generation generate(const Vec& memory) const;
-    explicit Encoder(const Weights&,bool use_tiles=false);
+    explicit Encoder(const Weights&,CpuPolicy policy={},CpuPool* scheduler=nullptr);
     Vec forward(const Vec& stem_nchw,int h,int w,const Trace& trace={},std::chrono::steady_clock::time_point* head_start=nullptr,bool visual=false) const;
 };
 }

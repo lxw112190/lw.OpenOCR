@@ -55,7 +55,7 @@ void rotate(Vec& qkv,int step){
 }
 
 Encoder::Generation Encoder::generate(const Vec& memory) const {
-    if(!tiled || memory.empty() || memory.size()%(dim*4))
+    if(memory.empty() || memory.size()%(dim*4))
         throw std::logic_error("invalid AR visual memory");
     std::array<Cache,2> layers;
     for(size_t i=0;i<layers.size();i++){
@@ -65,13 +65,13 @@ Encoder::Generation Encoder::generate(const Vec& memory) const {
         layer.history.reserve(limit*dim*2);
     }
     auto token_linear=[&](const Vec& input,const std::string& name,int out){
+        if(!cpu.packed())return linear(input,name,int(input.size()),out,false);
         const auto& w=param(name+".weight");
         int k=int(input.size()),n=(out+7)&~7;
         if(w.size()!=size_t(k)*n)throw std::logic_error("invalid AR projection");
         Vec y(n);
 #if defined(_M_X64) || defined(__x86_64__)
-        static const bool fast=has_avx2();
-        if(fast)avx_token(input.data(),w.data(),y.data(),k,n);
+        if(cpu.avx2())avx_token(input.data(),w.data(),y.data(),k,n);
         else
 #endif
         for(int j=0;j<n;j+=8){

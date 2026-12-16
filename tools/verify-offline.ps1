@@ -52,7 +52,7 @@ if($LinePpm){
         $raw=& $cli rec --model $modelPath --image (Resolve-Path -LiteralPath $LinePpm).Path
         if($LASTEXITCODE){ throw 'Recognition failed' }
         $result=$raw | ConvertFrom-Json
-        if($result.backend -ne 'cpu-scalar' -or $null -eq $result.text -or $null -eq $result.score){ throw 'Invalid response' }
+        if($result.backend -ne 'cpu-auto' -or $null -eq $result.text -or $null -eq $result.score){ throw 'Invalid response' }
         if($PSBoundParameters.ContainsKey('ExpectedText') -and $result.text -cne $ExpectedText){ throw 'Unexpected text' }
         Write-Output $raw
     } finally { [Console]::OutputEncoding=$old }

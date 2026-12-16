@@ -3,10 +3,11 @@
 <OutputType>Exe</OutputType>
 <TargetFramework>net10.0</TargetFramework>
 <ImplicitUsings>enable</ImplicitUsings>
+<NativeDir Condition="'$(NativeDir)' == ''">../../../build/win-x64/Release</NativeDir>
 <PlatformTarget>x64</PlatformTarget>
 </PropertyGroup>
 <ItemGroup>
 <ProjectReference Include="../../../src/dotnet/lw.OpenOCR.NET/lw.OpenOCR.NET.csproj"/>
-<None Include="../../../build/win-x64/Release/lw_openocr.dll" Link="lw_openocr.dll" CopyToOutputDirectory="PreserveNewest"/>
+<None Include="$(NativeDir)/lw_openocr.dll" Link="lw_openocr.dll" CopyToOutputDirectory="PreserveNewest"/>
 </ItemGroup>
 </Project>

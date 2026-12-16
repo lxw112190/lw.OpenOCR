@@ -7,11 +7,13 @@ using System.Runtime.CompilerServices;
 namespace lw.OpenOCR;
 
 public enum PixelFormat { Bgr8=1, Rgb8=2, Gray8=3 }
+public enum CpuIsa { Auto=0, Scalar=1, Avx2=2, Sse2=4 /* report only */ }
 public enum OcrBackend { Cpu=0, Vulkan=1 }
 public sealed record VulkanDevice(int Index,string Name);
 public enum OcrMode { Line=1, Detect=2, Full=3, LineAr=4, FullAr=5 }
 public readonly record struct OcrPoint(float X,float Y);
 public sealed record OpenOcrOptions(string ModelDirectory, int LogicalBatch=32, int MicroBatch=8) {
+    public CpuIsa RequestedIsa {get;init;}
     public OcrBackend Backend {get;init;}=OcrBackend.Cpu;
     public int DeviceIndex {get;init;}=-1;
     public ulong MaxWorkspaceBytes {get;init;}
@@ -48,6 +50,15 @@ public sealed class OpenOcrEngine : IDisposable {
         Check(Native.lwocr_backend_info(context,out var adapter,out var count));
         return (adapter.Index,adapter.Label,count);
     }
+    // ABI v1 builds before the CPU policy query cannot report their active kernels.
+    public CpuIsa? GetCpuIsa() {
+        if(context.IsClosed)throw new ObjectDisposedException(nameof(OpenOcrEngine));
+        if(Backend!=OcrBackend.Cpu)return null;
+        try {
+            Check(Native.lwocr_get_cpu_isa(context,out var actual));
+            return (CpuIsa)actual;
+        } catch(EntryPointNotFoundException) { return null; }
+    }
     static readonly UTF8Encoding Utf8 = new(false,true);
     static void Check(int status) {
         if(status!=0) throw new OpenOcrException(status,
@@ -63,6 +74,7 @@ public sealed class OpenOcrEngine : IDisposable {
         Mode=options.Mode;
         Backend=options.Backend;
         cfg.Backend=(int)Backend;
+        cfg.Isa=(int)options.RequestedIsa;
         cfg.Device=options.DeviceIndex;
         cfg.Workspace=options.MaxWorkspaceBytes;
         cfg.Mode=(int)Mode;

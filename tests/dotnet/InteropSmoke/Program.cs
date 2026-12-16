@@ -12,6 +12,12 @@ if(args is ["--abi-only"]) return;
 var bytes=File.ReadAllBytes(args[1]);
 var image=new PixelBuffer(bytes.AsMemory(bytes.Length-290*45*3),290,45,870,PixelFormat.Rgb8);
 using var engine=new OpenOcrEngine(new(args[0]));
+if(engine.GetCpuIsa() is {} actual) {
+    Expect(actual is CpuIsa.Avx2 or CpuIsa.Sse2 or CpuIsa.Scalar);
+    using var scalar=new OpenOcrEngine(new(args[0]){RequestedIsa=CpuIsa.Scalar});
+    Expect(scalar.GetCpuIsa()==CpuIsa.Scalar);
+    Console.WriteLine($"CPU {actual}, explicit scalar OK");
+}
 try { engine.Run(image with {Stride=1}); throw new Exception(); }
 catch(ArgumentException) {}
 var result=engine.RecognizeBatch([image,new PixelBuffer(new byte[4],2,2,2,PixelFormat.Gray8)]);

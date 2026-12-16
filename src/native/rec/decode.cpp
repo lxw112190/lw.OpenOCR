@@ -1,5 +1,5 @@
 #include <atomic>
-#include <future>
+#include <array>
 #include <chrono>
 #include "decode.h"
 #ifdef LWOCR_ENABLE_VULKAN
@@ -84,7 +84,7 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
     std::vector<Job> jobs;
     for(auto& group:plan(images,batch)) for(auto i:group.indices)
         jobs.push_back({i,group.h,group.w});
-    if(workers>1)std::stable_sort(jobs.begin(),jobs.end(),[](auto a,auto b){return a.w*a.h>b.w*b.h;});
+    if(pool->size()>1)std::stable_sort(jobs.begin(),jobs.end(),[](auto a,auto b){return a.w*a.h>b.w*b.h;});
     std::atomic<size_t> next{0};
     auto worker=[&](){
       lwocr_timing local{};
@@ -107,7 +107,7 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         }else
 #endif
         {
-            auto x=stem(model.weights,input,group.h,group.w);
+            auto x=stem->run(input,group.h,group.w);
             logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar);
             if(ar)generated=encoder->generate(logits);
         }
@@ -121,7 +121,7 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
             }
             generated.ids.resize(count);
             float score=count?float(sum/count):0.f;
-            results[i]={clean(std::move(generated.ids),model.characters,score),score};
+            results[i]={clean(std::move(generated.ids),characters,score),score};
         }else if(graph){
             // GPU returns one (class, probability) per timestep. Blank separates repeats.
             Tokens ids;
@@ -136,8 +136,8 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
                 prev=id;
             }
             float score=ids.empty()?0.f:float(sum/ids.size());
-            results[i]={clean(std::move(ids),model.characters,score),score};
-        }else results[i]=decode(logits,model.characters);
+            results[i]={clean(std::move(ids),characters,score),score};
+        }else results[i]=decode(logits,characters);
         if(timing) {
             using Ms=std::chrono::duration<double,std::milli>;
             local.preprocess_ms+=Ms(t1-t0).count();
@@ -148,9 +148,8 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
     }
       return local;
     };
-    std::vector<std::future<lwocr_timing>> tasks;
-    for(size_t i=1;i<jobs.size() && i<size_t(workers);i++)
-        tasks.emplace_back(std::async(std::launch::async,worker));
+    std::array<lwocr_timing,8> counters{};
+    pool->run(int(jobs.size()),[&](int lane,int){counters.at(lane)=worker();});
     auto merge=[&](lwocr_timing t){
         if(!timing)return;
         timing->preprocess_ms+=t.preprocess_ms;
@@ -158,8 +157,7 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         timing->rec_head_ms+=t.rec_head_ms;
         timing->decode_ms+=t.decode_ms;
     };
-    merge(worker());
-    for(auto& task:tasks)merge(task.get());
+    for(const auto& counter:counters)merge(counter);
     return results;
 }
 }
