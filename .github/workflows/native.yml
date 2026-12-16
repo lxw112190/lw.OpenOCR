@@ -69,3 +69,52 @@ jobs:
           path: ${{ env.STUDIO_DIR }}/
           if-no-files-found: error
           compression-level: 1
+  release:
+    name: Publish Windows Studio
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [smoke, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Validate stable version
+        run: '[[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/download-artifact@v4
+        with:
+          name: lw.OpenOCR-Windows-x64-CPU-with-models
+          path: studio
+      - name: Verify and archive the tested Windows package
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="lw.OpenOCR-${GITHUB_REF_NAME#v}-Windows-x64-CPU-with-models.zip"
+          (
+            cd studio
+            sed '1s/^\xEF\xBB\xBF//;s/\r$//' SHA256SUMS | sha256sum --strict --check -
+            test -s app/lw.OpenOCR.WinForms.exe
+            for model in det rec_ctc rec_ar; do
+              test -s "app/models/OpenOCRv2/$model/model.safetensors"
+            done
+            zip -qr "../$file" .
+          )
+          sha256sum "$file" > "$file.sha256"
+          echo "PACKAGE=$file" >> "$GITHUB_ENV"
+      - name: Publish release from the pushed tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## Windows x64 离线体验包
+
+          下载下方 **CPU-with-models.zip** 并完整解压，双击 `app/lw.OpenOCR.WinForms.exe`。需要 .NET Framework 4.8。内置 OpenOCRv2 的 DET、REC-CTC 和 REC-AR 模型，无需另行下载。
+
+          支持整图识别、仅检测和单行识别，可导出 TXT 或 JSON。包含 C ABI、C# SDK 和命令行工具。本包使用 CPU，Vulkan 需从源码启用。
+
+          ## Windows quick start
+
+          Extract the **CPU-with-models.zip** archive and run `app/lw.OpenOCR.WinForms.exe` on Windows x64 with .NET Framework 4.8. The detector and both recognizers are included. Drag an image into the preview and click **开始识别**.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "lw.OpenOCR $GITHUB_REF_NAME" --notes-file notes.md \
+            "$PACKAGE" "$PACKAGE.sha256"
