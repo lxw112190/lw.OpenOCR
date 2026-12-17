@@ -13,6 +13,12 @@ void main(){
     barrier();
     if(y==0 && col<p[4]){
         for(int j=1;j<8;j++)s+=part[j][x];
-        a[p[2]+col]=s;
+        uint dst=p[2]+col;
+        if(p[6]==1)s+=a[dst];
+        if(p[6]==4){
+            float gate=a[dst];
+            s=gate/(1+exp(-gate))*s;
+        }
+        a[dst]=s;
     }
 }

@@ -125,12 +125,19 @@ struct Graph::Impl {
         U groups=(n+127)/128;
         gpu->run(k,std::min(groups,32768u),(groups+32767)/32768,args);
     }
-    Tensor product(const Tensor& x,const S& key,bool bias=false,U sy=1,U sx=1){
+    Tensor product(const Tensor& x,const S& key,bool bias=false,U sy=1,U sx=1,
+                   const Tensor* target=nullptr,U op=0,const S& bnKey={}){
         const auto& weight=params->at(key+".weight");
         auto& s=weight.shape;
         U n=U(s.at(0)),ic=U(s.at(1)),k=s.size()==4?U(s[2]):1;
         U b=bias?at(key+".bias"):0;
-        auto y=alloc(x.h/sy,x.w/sx,n);
+        // Wide owns each destination vector once. Residual and SwiGLU
+        // read the previous vector before overwriting it, never the input.
+        bool wide=ic%16==0 && n%4==0 && n>=16;
+        bool vector=x.h*x.w==1 && !b && k==1 && bnKey.empty();
+        if(target)require((wide || vector) && target->c==n && target->h==x.h/sy && target->w==x.w/sx
+                          && target->addr()!=x.addr(),"in-place projection");
+        auto y=target?*target:alloc(x.h/sy,x.w/sx,n);
         if(ic==1 && k>1){
             require(n==x.c && sx==sy,key);
             require(n%4==0,"depthwise alignment");
@@ -143,15 +150,29 @@ struct Graph::Impl {
         }else{
             require(ic==x.c && (k!=1 || (sx==1 && sy==1)),key);
             U rows=y.h*y.w;
-            if(rows==1 && !b && k==1)
-                gpu->run(Vector,(n+15)/16,1,{x.addr(),weight.offset,y.addr(),1,n,ic});
-            else if(ic%16==0 && n%4==0 && n>=16)
-                gpu->run(Wide,(n+63)/64,(rows+63)/64,
-                         {x.addr(),weight.offset,y.addr(),rows,n,ic*k*k,k,ic,x.w,x.h,y.w,sx,sy,b});
+            if(vector){
+                gpu->run(Vector,(n+15)/16,1,{x.addr(),weight.offset,y.addr(),1,n,ic,op});
+                return y;
+            }else if(wide){
+                U mean=0,scale=0,shift=0;
+                if(!bnKey.empty()){
+                    mean=at(bnKey+".running_mean");
+                    scale=at(bnKey+".weight");
+                    shift=at(bnKey+".bias");
+                }
+                bool narrow=n<=32;
+                U tile=narrow?32:64;
+                gpu->run(narrow?Narrow:Wide,(n+tile-1)/tile,(rows+tile-1)/tile,
+                         {x.addr(),weight.offset,y.addr(),rows,n,ic*k*k,k,ic,x.w,x.h,y.w,sx,sy,b,
+                          op,mean,scale,shift});
+                return y;
+            }
             else
                 gpu->run(Gemm,(n+31)/32,(rows+31)/32,
                          {x.addr(),weight.offset,y.addr(),rows,n,ic*k*k,k,ic,x.w,x.h,y.w,sx,sy,b});
         }
+        if(!bnKey.empty())return bn(y,bnKey,op);
+        require(!op,"unsupported projection epilogue");
         return y;
     }
     Tensor bn(Tensor x,const S& key,U activation){
@@ -197,8 +218,8 @@ struct Graph::Impl {
     }
     void mlp(const Tensor& x,const Tensor& z,const S& p){
         auto g=product(z,p+"w1");
-        combine(g,product(z,p+"w3"),4);
-        combine(x,product(g,p+"w2"));
+        product(z,p+"w3",false,1,1,&g,4);
+        product(g,p+"w2",false,1,1,&x,1);
     }
     Tensor encode(Tensor x){
         for(int i=0;i<2;i++){
@@ -212,12 +233,12 @@ struct Graph::Impl {
                 if(!s || (s==1 && b<2)){
                     auto z=norm(product(x,p+"dwconv",true),p+"norm",true);
                     z=unary(product(z,p+"pw1",true),2);
-                    combine(x,product(z,p+"pw2",true));
+                    product(z,p+"pw2",true,1,1,&x,1);
                 }else{
                     auto qkv=product(norm(x,p+"norm1"),p+"qkv",true);
                     rope(qkv,x.w);
                     auto z=attend(qkv,qkv.addr()+x.c,x.h*x.w,3*x.c,x.c);
-                    combine(x,product(z,p+"proj",true));
+                    product(z,p+"proj",true,1,1,&x,1);
                     mlp(x,norm(x,p+"norm2"),p+"mlp.");
                 }
             }
@@ -263,9 +284,9 @@ struct Graph::Impl {
                 rope(qkv,0,step);
                 U cache=history[i].addr();
                 flat(Point,2*dim,{0,qkv.addr()+dim,cache+step*2*dim,2*dim,dim});
-                combine(x,product(attend(qkv,cache,step+1,2*dim,dim),p+"self_attn.out_proj"));
+                product(attend(qkv,cache,step+1,2*dim,dim),p+"self_attn.out_proj",false,1,1,&x,1);
                 auto q=product(norm(x,p+"norm2"),p+"cross_attn.q");
-                combine(x,product(attend(q,kv[i].addr(),visual.h*visual.w,2*dim,dim),p+"cross_attn.out_proj"));
+                product(attend(q,kv[i].addr(),visual.h*visual.w,2*dim,dim),p+"cross_attn.out_proj",false,1,1,&x,1);
                 mlp(x,norm(x,p+"norm3"),p+"ffn.");
             }
             auto logits=product(norm(x,"decoder.norm_out"),"decoder.tgt_word_prj");
@@ -278,7 +299,7 @@ struct Graph::Impl {
     }
 
     Tensor block(const Tensor& x,const S& p,U stride=1,U act=1){
-        return bn(product(x,p+".conv",false,stride,stride),p+".bn",act);
+        return product(x,p+".conv",false,stride,stride,nullptr,act,p+".bn");
     }
     void insert(const Tensor& dst,const Tensor& src,U channel){
         require(dst.h==src.h && dst.w==src.w && channel+src.c<=dst.c,"concat shape");
@@ -320,14 +341,14 @@ struct Graph::Impl {
         }
         if(s){
             S a="backbone.dcn_adapters."+name+".";
-            auto y=bn(product(x,a+"reduce"),a+"bn1",1);
+            auto y=product(x,a+"reduce",false,1,1,nullptr,1,a+"bn1");
             auto d=product(y,a+"dcn.conv_offset",true);
             auto patch=alloc(y.h,y.w,9*y.c);
             flat(Spatial,patch.size(),{4,y.addr(),patch.addr(),patch.size(),y.h,y.w,y.c,y.w,d.addr()});
             auto z=alloc(y.h,y.w,y.c);
             gpu->run(Wide,(y.c+63)/64,(y.h*y.w+63)/64,
                      {patch.addr(),at(a+"dcn.weight"),z.addr(),y.h*y.w,y.c,9*y.c,1,9*y.c});
-            combine(x,bn(product(bn(z,a+"bn2",1),a+"expand"),a+"bn3",0));
+            product(bn(z,a+"bn2",1),a+"expand",false,1,1,&x,3,a+"bn3");
         }
         return x;
     }
@@ -337,7 +358,7 @@ struct Graph::Impl {
         x=product(product(x,"neck.lateral_convs.0.conv",true),"neck.fpn_convs.0.conv",true);
         auto y=alloc(400,400,x.c);
         flat(Spatial,y.size(),{3,x.addr(),y.addr(),y.size(),x.h,x.w,x.c,y.w});
-        for(int i=0;i<2;i++)y=unary(product(y,"bbox_head.cls_convs."+std::to_string(i)+".conv",true),6);
+        for(int i=0;i<2;i++)y=product(y,"bbox_head.cls_convs."+std::to_string(i)+".conv",true,1,1,nullptr,6);
         auto out=product(y,"det_head",true);
         auto values=gpu->read(out.addr(),out.size());
         const U n=400*400;

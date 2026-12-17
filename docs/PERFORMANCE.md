@@ -368,3 +368,33 @@ python tools/perf/check_rec_rounding.py build/ordered-real/0-base.json build/ord
 python tools/perf/score_receipts.py build/ordered-real/0-base.json build/ordered-real/0-candidate.json build/sroie
 python tools/perf/test_rec_rounding.py
 ```
+
+## 2026-12-17 | Vulkan 整图 A/B
+
+同机 Release x64，基线 8a42f3b 构建后保存 DLL 为 build/vkbench/baseline.dll。使用 python tests/parity/vulkan.py --dll <DLL> --index <GPU> --modes 35 --repeat 5，依次运行基线、候选、候选、基线。500×500 样例，16 行。每个模式丢弃第一次，取后四次整图总耗时中位数，再对两轮中位数取平均。调度数为单次推理。
+
+| GPU | 模式 | 基线 ms | 融合 ms | 延迟下降 | 调度数 |
+|---|---|---:|---:|---:|---:|
+| RTX 4060 Laptop | CTC | 351.74 | 339.59 | 3.5% | 4036 → 3378 |
+| RTX 4060 Laptop | AR | 468.36 | 446.47 | 4.7% | 12268 → 9954 |
+| AMD Radeon(TM) Graphics | CTC | 1033.74 | 989.44 | 4.3% | 4036 → 3378 |
+| AMD Radeon(TM) Graphics | AR | 1357.33 | 1304.08 | 3.9% | 12268 → 9954 |
+
+两轮各配置均通过参考文本、分数和几何检查。计时后补齐单行带偏置或 BN 的分派条件，重新编译并在两卡运行五模式回归，未重复完整 A/B。单图结果不能推断多页吞吐或显存收益。
+
+## 2026-12-17 | Vulkan 窄通道分块
+
+- 在上一轮融合基础上新增 Narrow，16～32 输出通道的对齐投影采用 32×32，其他宽投影保持 64×64。共享 projection.glsl，检测头两次 ReLU 在写回时执行。
+- cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --repeat 2 --index 1 和 --index 0 均通过五模式。git diff --check 通过。
+- 同机交替对照相对上一轮整图延迟降低 1.6%～3.9%。未保留核显回退的插值融合或收益不稳定的 RGB 首层。未测多页、显存及其他驱动。下一步用 Vulkan timestamp 区分检测计算、传输和等待。
+
+沿用前一节 500×500 单图、两轮反向配对和中位数统计方法，基线改为上轮融合 DLL（build/vkbench/fused.dll），本轮日志为 build/vkbench/final-*.log。不同轮次机器状态有波动，勿直接跨表相减。
+
+| GPU | 模式 | 上轮复测 ms | 本轮 ms | 耗时下降 |
+|---|---|---:|---:|---:|
+| RTX 4060 Laptop | CTC | 336.80 | 330.66 | 1.8% |
+| RTX 4060 Laptop | AR | 441.10 | 434.26 | 1.6% |
+| AMD Radeon(TM) Graphics | CTC | 1099.58 | 1056.79 | 3.9% |
+| AMD Radeon(TM) Graphics | AR | 1416.96 | 1380.70 | 2.6% |
+
+RTX CTC 第一轮 333.48 → 333.875 ms，第二轮 340.125 → 327.44 ms。单图两轮不足以确认稳定收益。每次 CTC / AR 调度分别为 3376 / 9952。

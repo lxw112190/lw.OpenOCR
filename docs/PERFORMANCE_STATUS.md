@@ -119,3 +119,16 @@ ctest --test-dir build/perf-cpu -C Release --output-on-failure
 - 新增 LWOCR_STREAM_FFN、LWOCR_STREAM_DET、det.residual_projection 统计和逐框比较工具。两开关默认关闭，体验包不变。近似激活在旋转页超出 1e-5 诊断目标，已移除。
 - cmake --build build/ordered --config Release --parallel、ctest --test-dir build/ordered -C Release --output-on-failure 13/13 通过。python tools/perf/test_rec_rounding.py 2/2 通过。run_ab.py --interleave 相对 bbe77c25ae5e 20 页 1.013×、24 张收据 1.031×，逐项一致。score_receipts.py 与 check_rec_rounding.py --max-delta 0 核对 1503 条预测一致。
 - 未达大幅提速目标，收据结束私有内存高 20.5 MiB。下一步评估 REC 跨层调度、矩阵权重流量和线程缓冲保留，独立验证不同 CPU 与中文样本。详细复测步骤见 docs/PERFORMANCE.md。本轮未重新打包、未推送。
+
+## 2026-12-17 | Vulkan 整图投影融合
+
+- Wide 融合卷积后的 BN、ReLU 和残差，Wide 与 Vector 支持原位残差与 SwiGLU，覆盖编码器和 AR 单 token 投影。未改 CPU、权重或分辨率。
+- cmake -S . -B build/vkbench -G "Visual Studio 17 2022" -A x64 -DLWOCR_ENABLE_VULKAN=ON 和 cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。
+- python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --repeat 2 --index 1 和 --index 0 两卡均通过全部五种模式。相对 8a42f3b，样例整图延迟下降 3.5%～4.7%。详见 docs/PERFORMANCE.md。
+- 尚未验证多页语料、显存峰值及其他驱动。下一步分析 DET 和 AR 剩余独立 dispatch 的 GPU 时间。
+
+## 2026-12-17 | Vulkan 窄通道分块
+
+- 在上一轮融合基础上新增 Narrow，16～32 输出通道的对齐投影采用 32×32，其他宽投影保持 64×64。共享 projection.glsl，检测头两次 ReLU 在写回时执行。
+- cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --repeat 2 --index 1 和 --index 0 均通过五模式。git diff --check 通过。
+- 同机交替对照相对上一轮整图延迟降低 1.6%～3.9%。未保留核显回退的插值融合或收益不稳定的 RGB 首层。未测多页、显存及其他驱动。下一步用 Vulkan timestamp 区分检测计算、传输和等待。

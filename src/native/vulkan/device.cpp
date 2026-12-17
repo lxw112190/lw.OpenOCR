@@ -226,7 +226,7 @@ Device::Device(int index,U floats):state(std::make_unique<State>()),capacity(flo
     VK(vkCreateFence(s.dev,&fc,nullptr,&s.fence));
 #define CREATE(name) s.pipeline(name,code##name,sizeof(code##name))
     CREATE(Gemm); CREATE(Point); CREATE(Spatial); CREATE(Attention); CREATE(Normalize); CREATE(Vector);
-    CREATE(Tile); CREATE(Softmax); CREATE(Top); CREATE(Wide); CREATE(Depthwise);
+    CREATE(Tile); CREATE(Softmax); CREATE(Top); CREATE(Wide); CREATE(Narrow); CREATE(Depthwise);
 #undef CREATE
 }
 Device::~Device()=default;

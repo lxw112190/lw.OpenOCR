@@ -157,14 +157,14 @@ if(LWOCR_ENABLE_VULKAN)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   find_program(SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
   set(vkdir "${CMAKE_CURRENT_SOURCE_DIR}/src/native/vulkan")
-  set(modules Gemm Point Spatial Attention Normalize Vector Tile Softmax Top Wide Depthwise)
+  set(modules Gemm Point Spatial Attention Normalize Vector Tile Softmax Top Wide Narrow Depthwise)
   list(TRANSFORM modules PREPEND "${vkdir}/")
   list(TRANSFORM modules APPEND ".comp")
   set(blob "${CMAKE_CURRENT_BINARY_DIR}/shaders.inc")
   add_custom_command(OUTPUT "${blob}"
     COMMAND "${Python3_EXECUTABLE}" "${vkdir}/embed.py" "${blob}"
             "${Vulkan_GLSLC_EXECUTABLE}" "${SPIRV_VAL}" ${modules}
-    DEPENDS "${vkdir}/embed.py" "${vkdir}/common.glsl" ${modules} VERBATIM)
+    DEPENDS "${vkdir}/embed.py" "${vkdir}/common.glsl" "${vkdir}/projection.glsl" ${modules} VERBATIM)
   target_sources(rec_scalar PRIVATE "${vkdir}/device.cpp" "${vkdir}/graph.cpp" "${blob}")
   target_include_directories(rec_scalar PUBLIC "${vkdir}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(rec_scalar PUBLIC LWOCR_ENABLE_VULKAN=1)
