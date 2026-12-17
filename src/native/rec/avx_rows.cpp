@@ -113,31 +113,51 @@ void avx_swiglu(float* gate,const float* value,int count){
     for(;i<count;i++)gate[i]=gate[i]/(1.f+std::exp(-gate[i]))*value[i];
 }
 
-// Eight queries per block. Keep exp and the FP64 sum in the original order.
+// K and V are contiguous [key,32]. Each score vector holds eight queries
+// for one key, so both reductions can proceed in the original scalar order.
+void avx_qk8(const float* queries,int stride,const float* keys,float* dots,int n){
+    __m256 q[32];
+    for(int d=0;d<32;d++){
+        auto p=queries+d;
+        q[d]=_mm256_set_ps(p[7*stride],p[6*stride],p[5*stride],p[4*stride],
+                           p[3*stride],p[2*stride],p[stride],p[0]);
+    }
+    for(int j=0;j<n;j+=8){
+        __m256 scores[8]{};
+        for(int d=0;d<32;d++){
+            for(int k=0;k<8;k++){
+                auto key=_mm256_broadcast_ss(keys+(j+k)*32+d);
+                scores[k]=_mm256_add_ps(scores[k],_mm256_mul_ps(q[d],key));
+            }
+        }
+        for(int k=0;k<8;k++)_mm256_storeu_ps(dots+(j+k)*8,scores[k]);
+    }
+}
+
 void avx_attention8(float* dots,const float* values,float* dst,int n,int stride){
     {
         LW_SCOPE("attention.softmax");
         const auto divisor=_mm256_set1_ps(std::sqrt(32.f));
-        for(int r=0;r<8;r++){
-            float* row=dots+r*n;
-            auto high=_mm256_set1_ps(-INFINITY);
-            for(int j=0;j<n;j+=8){
-                auto x=_mm256_div_ps(_mm256_loadu_ps(row+j),divisor);
-                _mm256_storeu_ps(row+j,x);
-                high=_mm256_max_ps(high,x);
-            }
-            float peaks[8];
-            _mm256_storeu_ps(peaks,high);
-            float peak=peaks[0];
-            for(int j=1;j<8;j++)if(peaks[j]>peak)peak=peaks[j];
-            avx_exp(row,n,peak);
-            double total=0;
-            for(int j=0;j<n;j++)total+=row[j];
-            const auto scale=_mm256_set1_pd(total);
-            for(int j=0;j<n;j+=4){
-                auto v=_mm256_cvtps_pd(_mm_loadu_ps(row+j));
-                _mm_storeu_ps(row+j,_mm256_cvtpd_ps(_mm256_div_pd(v,scale)));
-            }
+        auto high=_mm256_set1_ps(-INFINITY);
+        for(int j=0;j<n;j++){
+            auto x=_mm256_div_ps(_mm256_loadu_ps(dots+j*8),divisor);
+            _mm256_storeu_ps(dots+j*8,x);
+            high=_mm256_max_ps(high,x);
+        }
+        for(int j=0;j<n;j++){
+            auto p=dots+j*8;
+            _mm256_storeu_ps(p,_mm256_sub_ps(_mm256_loadu_ps(p),high));
+        }
+        avx_exp(dots,n*8,0.f);
+        auto lo=_mm256_setzero_pd(),hi=_mm256_setzero_pd();
+        for(int j=0;j<n;j++){
+            lo=_mm256_add_pd(lo,_mm256_cvtps_pd(_mm_loadu_ps(dots+j*8)));
+            hi=_mm256_add_pd(hi,_mm256_cvtps_pd(_mm_loadu_ps(dots+j*8+4)));
+        }
+        for(int j=0;j<n;j++){
+            auto p=dots+j*8;
+            _mm_storeu_ps(p,_mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(p)),lo)));
+            _mm_storeu_ps(p+4,_mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(p+4)),hi)));
         }
     }
     LW_SCOPE("attention.pv");
@@ -148,7 +168,7 @@ void avx_attention8(float* dots,const float* values,float* dst,int n,int stride)
             auto lo=_mm256_loadu_ps(values+i*32+d);
             auto hi=_mm256_loadu_ps(values+i*32+d+8);
             for(int q=0;q<4;q++){
-                auto p=_mm256_broadcast_ss(dots+(r+q)*n+i);
+                auto p=_mm256_broadcast_ss(dots+i*8+r+q);
                 a[q]=_mm256_add_ps(a[q],_mm256_mul_ps(p,lo));
                 b[q]=_mm256_add_ps(b[q],_mm256_mul_ps(p,hi));
             }
@@ -223,7 +243,7 @@ void avx_head6(const float* const* rows,const float* weights,float* dst){
 // so reloading the FP32 partial sum does not change accumulation order.
 template<int R>
 static void slice_tile(const float* x,const float* w,float* dst,
-                       int channels,int full_k,int n,bool first){
+                       int channels,int pitch,int full_k,int n,bool first){
     __m256 lo[R],hi[R];
     for(int r=0;r<R;++r){
         lo[r]=first?_mm256_setzero_ps():_mm256_loadu_ps(dst+r*n);
@@ -232,7 +252,7 @@ static void slice_tile(const float* x,const float* w,float* dst,
     for(int i=0;i<channels;i++,w+=8){
         auto left=_mm256_loadu_ps(w),right=_mm256_loadu_ps(w+8*full_k);
         for(int r=0;r<R;r++){
-            auto v=_mm256_broadcast_ss(x+r*channels+i);
+            auto v=_mm256_broadcast_ss(x+r*pitch+i);
             lo[r]=_mm256_add_ps(lo[r],_mm256_mul_ps(v,left));
             hi[r]=_mm256_add_ps(hi[r],_mm256_mul_ps(v,right));
         }
@@ -246,13 +266,19 @@ void avx_project_slice(const float* x,const float* weights,float* dst,
                        int rows,int channels,int full_k,int offset,int n){
     for(int m=0;m<rows;m+=48){
         const int end=std::min(m+48,rows);
-        for(int j=0;j<n;j+=16){
-            auto w=weights+j*full_k+offset*8;
-            int i=m;
-            for(;i+6<=end;i+=6)
-                slice_tile<6>(x+i*channels,w,dst+i*n+j,channels,full_k,n,offset==0);
-            for(;i<end;i++)
-                slice_tile<1>(x+i*channels,w,dst+i*n+j,channels,full_k,n,offset==0);
+        // Bound the hot pair of Kx8 panels to 8 KiB for wide projections.
+        // Each intermediate store is FP32, preserving the ordered reduction.
+        const int step=channels>=512?128:channels;
+        for(int k=0;k<channels;k+=step){
+            const int count=std::min(step,channels-k);
+            for(int j=0;j<n;j+=16){
+                auto w=weights+j*full_k+(offset+k)*8;
+                int i=m;
+                for(;i+6<=end;i+=6)
+                    slice_tile<6>(x+i*channels+k,w,dst+i*n+j,count,channels,full_k,n,offset+k==0);
+                for(;i<end;i++)
+                    slice_tile<1>(x+i*channels+k,w,dst+i*n+j,count,channels,full_k,n,offset+k==0);
+            }
         }
     }
 }

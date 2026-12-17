@@ -287,19 +287,16 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
                 float* keys=scratch.data();
                 float* values=keys+32*n;
                 float* dots=values+32*n;
-                float queries[8*32];
                 for(int head=32*lane;head<c;head+=32*lanes){
                     for(int j=0;j<n;j++){
                         auto k=qkv.data()+j*3*c+c+head;
-                        for(int d=0;d<32;d++)keys[j/8*256+d*8+j%8]=k[d];
+                        std::copy_n(k,32,keys+j*32);
                         std::copy_n(k+c,32,values+j*32);
                     }
                     for(int i=0;i<n;i+=8){
-                        for(int r=0;r<8;r++)
-                            std::copy_n(qkv.data()+(i+r)*3*c+head,32,queries+r*32);
                         {
                             LW_SCOPE("attention.qk");
-                            avx_rows(queries,keys,dots,32,n,8);
+                            avx_qk8(qkv.data()+i*3*c+head,3*c,keys,dots,n);
                         }
                         avx_attention8(dots,values,z.data()+i*c+head,n,c);
                     }

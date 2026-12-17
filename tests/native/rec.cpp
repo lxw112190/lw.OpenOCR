@@ -25,22 +25,25 @@ static_assert(lw::select_cpu(LWOCR_ISA_AUTO,{true,true}).avx2());
 static bool check_avx_blocks(){
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
-    constexpr int n=48,k=67;
-    for(int rows:{1,4,6,7,47,48,49,100}){
-        Vec weights(n*k),x(rows*k),expected(rows*n),out(rows*n,17.f);
-        for(int i=0;i<n*k;i++)weights[i]=float(i*23%101-50)/13;
-        for(int i=0;i<rows*k;i++)x[i]=float(i*13%37-18)/17;
-        for(int i=0;i<rows;i++)for(int j=0;j<n;j++)
-            for(int c=0;c<k;c++)expected[i*n+j]+=x[i*k+c]*weights[j/8*8*k+c*8+j%8];
-        int offset=0;
-        for(int width:{13,32,22}){
-            Vec slice(rows*width);
-            for(int i=0;i<rows;i++)
-                std::copy_n(x.data()+i*k+offset,width,slice.data()+i*width);
-            avx_project_slice(slice.data(),weights.data(),out.data(),rows,width,k,offset,n);
-            offset+=width;
+    constexpr int n=48;
+    for(int middle:{32,512,1024,1031}){
+        const int k=35+middle;
+        for(int rows:{1,4,6,7,47,48,49,100}){
+            Vec weights(n*k),x(rows*k),expected(rows*n),out(rows*n,17.f);
+            for(int i=0;i<n*k;i++)weights[i]=float(i*23%101-50)/13;
+            for(int i=0;i<rows*k;i++)x[i]=float(i*13%37-18)/17;
+            for(int i=0;i<rows;i++)for(int j=0;j<n;j++)
+                for(int c=0;c<k;c++)expected[i*n+j]+=x[i*k+c]*weights[j/8*8*k+c*8+j%8];
+            int offset=0;
+            for(int width:{13,middle,22}){
+                Vec slice(rows*width);
+                for(int i=0;i<rows;i++)
+                    std::copy_n(x.data()+i*k+offset,width,slice.data()+i*width);
+                avx_project_slice(slice.data(),weights.data(),out.data(),rows,width,k,offset,n);
+                offset+=width;
+            }
+            if(out!=expected)return false;
         }
-        if(out!=expected)return false;
     }
     constexpr int side=7,pitch=32*side;
     Vec src(side*pitch);
@@ -125,12 +128,18 @@ static int exhaustive_exp(){
 static bool check_attention() {
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
-    for(int n:{8,120,128,640}){
+    for(int n:{8,24,120,128,544,640}){
         constexpr int stride=64;
         Vec dots(8*n),values(n*32),expected(8*stride,0.f),out=expected;
-        for(int i=0;i<8*n;i++)dots[i]=float(i*37%811-400)/9;
+        Vec queries(8*stride),keys(n*32),ref(8*n);
+        for(int i=0;i<8*stride;i++)queries[i]=float(i*37%811-400)/91;
+        for(int i=0;i<n*32;i++)keys[i]=float(i*23%419-209)/73;
+        avx_qk8(queries.data(),stride,keys.data(),dots.data(),n);
+        for(int r=0;r<8;r++)for(int j=0;j<n;j++){
+            for(int d=0;d<32;d++)ref[r*n+j]+=queries[r*stride+d]*keys[j*32+d];
+            if(dots[j*8+r]!=ref[r*n+j])return false;
+        }
         for(int i=0;i<n*32;i++)values[i]=float(i*17%127-63)/32;
-        auto ref=dots;
         for(int r=0;r<8;r++){
             float* row=ref.data()+r*n;
             for(int j=0;j<n;j++)row[j]/=std::sqrt(32.f);
@@ -143,7 +152,9 @@ static bool check_attention() {
             }
         }
         avx_attention8(dots.data(),values.data(),out.data(),n,stride);
-        if(dots!=ref || out!=expected)return false;
+        if(out!=expected)return false;
+        for(int r=0;r<8;r++)for(int j=0;j<n;j++)
+            if(dots[j*8+r]!=ref[r*n+j])return false;
     }
 #endif
     return true;

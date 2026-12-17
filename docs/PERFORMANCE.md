@@ -67,7 +67,7 @@ The 20-page regression corpus (including generated pages) matched all 283 result
 Use a separate MSVC static CRT build. Run a single process per trace file. The summary reads the last request.
 
 ```powershell
-cmake -S . -B build/trace -G "Visual Studio 17 2022" -A x64 -DLWOCR_ENABLE_VULKAN=OFF -DCMAKE_CXX_FLAGS=/DLWOCR_TRACE=1
+cmake -S . -B build/trace -G "Visual Studio 17 2022" -A x64 -DLWOCR_ENABLE_VULKAN=OFF "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /DLWOCR_TRACE=1"
 cmake --build build/trace --config Release --target lw_openocr --parallel
 $env:LWOCR_TRACE_FILE = Join-Path (Get-Location) 'build/trace/final.csv'
 python tools/perf/run_ab.py --base build/perf-cpu/cf37a65.dll --candidate build/trace/Release/lw_openocr.dll --threads 8 --mode full --warmup 0 --iterations 1 --output build/unused --child candidate build/page/page.ppm
@@ -142,3 +142,38 @@ python tools/perf/run_ab.py --base build/perf-cpu/03c8dd6.dll --candidate build/
 同一商品页的 12 对样本有 9 对加快，配对速度比中位数 1.048×，范围 0.554～1.091×。实际累计时间 32.24 → 32.81 秒。单页时间在测试过程中发生明显波动，不能据此判断单页吞吐稳定改善。
 
 20 页回归集含合成页，8 线程，40 次逐页配对有 36 次加快。逐页两轮速度比取中位数后 19/20 页加快，page-00 为 0.952×。首轮总耗时 61.29 → 57.52 秒，反向轮 58.20 → 56.45 秒，两轮合计 119.50 → 113.97 秒（缩短 4.62%）。两轮峰值工作集平均 399.4 → 398.3 MiB，结束时私有内存平均 180.5 → 184.5 MiB。283 条结果的文字、分数和坐标逐项一致。该检查验证输出一致性，未重新测量真实标注上的 CER。
+
+## 2026-12-17 | REC AVX2 八查询并行
+
+基线 939c2dc。QK 改为按 key 连续存放 8 个查询分数，K/V 均按行复制。Softmax 每次更新 8 个独立最大值和两组四路 FP64 累加器，保持每个查询的 key 顺序和除法，PV 从相同布局读取。复用原有 72n 浮点工作区。原生单测覆盖 8、24、120、128、544、640 个 token，逐值对照点积、概率和输出。
+
+Windows x64 Release，8 线程。20 页含合成图，每页交替执行两个驻留进程，第二轮交换先后。283 条结果逐项一致（文字、分数、坐标）。第一轮 56.232 → 55.509 秒，第二轮 56.706 → 56.932 秒。40 对里 22 对加快，总耗时 112.938 → 112.441 秒，缩短 0.44%，不足以确认整图稳定提速。两轮平均峰值工作集 399.7 → 398.1 MiB。page-01 两次均无文字，只有 DET，速度比从 2.02× 变为 0.46×。全部页面均计入。DET 阶段合计 61.42 → 62.14 秒，下一轮优先分析 DET 热层。
+
+另用原有 trace 库和新 trace 库按旧新新旧各测商品页两次。跨线程累计均值 Softmax 1238.8 → 967.8 ms，QK 429.5 → 453.7 ms，Attention 合计 2149.8 → 1878.8 ms。REC 墙钟均值 880.6 → 823.4 ms。插桩数据仅用于定位热点。未测新标注 CER，未运行远端 CI，未重新打包。
+
+本地 CTest 13/13 通过，110.18 秒。复测命令如下，输出目录需未创建。
+
+```powershell
+cmake --build build/perf-cpu --config Release --parallel
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName;python tools/perf/run_ab.py --base build/perf-cpu/939c2dc.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --interleave --threads 8 --warmup 0 --iterations 1 --rounds 2 --output build/att-pair $pages;
+cmake --build build/trace --config Release --target lw_openocr --parallel
+ctest --test-dir build/perf-cpu -C Release --output-on-failure
+```
+
+## 2026-12-17 | DET 重复窗口复用与宽投影分块
+
+基线为上一轮含八查询 Attention 的本地 DLL（SHA-256 前缀 5b2f791b55），候选 44aba4933d。AVX2 普通卷积在同一线程内检查相邻窗口的全部输入位模式，仅当整组窗口与前一窗口完全相同时复制结果。排除边界、拼接输入和可变形卷积。512 通道及以上的投影按 128 个通道顺序累加，两个权重面板合计 8 KiB。单测增加 512、1024、1031 通道切片和跨 48 行分块的逐值比较。
+
+Windows x64 Release，8 线程，20 页含合成图，两个常驻进程逐页交替并在第二轮交换先后。第一轮整图 54.828 → 52.398 秒，第二轮 46.114 → 44.578 秒。合计 100.943 → 96.976 秒（缩短 3.93%，28/40 对加快），DET 57.045 → 52.901 秒（缩短 7.27%，37/40 对加快）。去掉没有检测结果的 page-01 后，整图缩短 3.27%，DET 缩短 6.24%。峰值工作集两轮平均 398.4 → 398.8 MiB，结束私有内存 184.8 → 182.5 MiB。283 条结果的文本、坐标和分数逐项一致。没有重新测量 CER。
+
+商品页旧新新旧插桩诊断，conv 墙钟均值 503.3 → 465.7 ms，det.slice 190.4 → 189.8 ms。两项改动联合测量，无法确认单独分块收益。后续应在纹理密集图片上拆分验证。trace 单独构建时有 MSVC C4530 警告，原因是插桩命令覆盖了 /EHsc。已恢复该选项并重新构建诊断库，以上插桩数据来自修正前，Release 测试始终启用 /EHsc。未运行远端 CI 或重新打包。
+
+本地 CTest 13/13 通过，93.66 秒。先保存上一轮 Release DLL 为 att.dll，再构建候选。输出目录需未创建。
+
+```powershell
+cmake --build build/perf-cpu --config Release --parallel
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+python tools/perf/run_ab.py --base build/perf-cpu/att.dll --candidate build/perf-cpu/Release/lw_openocr.dll --mode full --interleave --threads 8 --warmup 0 --iterations 1 --rounds 2 --output build/det-pair $pages;
+cmake --build build/trace --config Release --target lw_openocr --parallel
+ctest --test-dir build/perf-cpu -C Release --output-on-failure
+```

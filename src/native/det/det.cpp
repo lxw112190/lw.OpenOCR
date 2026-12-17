@@ -6,6 +6,7 @@
 #include "det_schema.inc"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <numeric>
 #include <tuple>
@@ -283,6 +284,26 @@ struct Net {
         if(tile==8 && n%16==0)split+=(limit-split)/24*24;
         for(int r=begin*tile;r<limit;){
             int rows=r<split?6:tile;
+            // Reuse the preceding normalized output only within this lane.
+            // A shift by one stride must match across the entire receptive
+            // field of every window. Avoid borders, deformable and concat ops.
+            if(wide && !sources && !offset && k>1 && r>begin*tile){
+                int y=r/out.n*stride-pad,left=(r%out.n-1)*stride-pad;
+                int span=(rows-1)*stride+k;
+                if(left>=0 && left+stride+span<=x.n && y>=0 && y+k<=x.n){
+                    int dy=0;
+                    for(;dy<k;dy++){
+                        auto src=x.at(y+dy,left);
+                        if(std::memcmp(src,src+stride*ic,size_t(span)*ic*sizeof(float)))break;
+                    }
+                    if(dy==k){
+                        auto prev=out.a.data()+(r-1)*oc;
+                        for(int l=1;l<=rows;l++)std::copy_n(prev,oc,prev+l*oc);
+                        r+=rows;
+                        continue;
+                    }
+                }
+            }
             if(!direct)for(int l=0;l<rows;l++){
                 int y=(r+l)/out.n,j=(r+l)%out.n;
                 // Contiguous NHWC interior windows need one copy per scanline.
