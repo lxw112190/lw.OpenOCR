@@ -36,7 +36,7 @@ struct lwocr_context {
         const bool vulkan=cfg.backend==LWOCR_VULKAN;
         auto pool=std::make_shared<lw::CpuPool>(vulkan?1:threads);
         if(is_page(mode))det=std::make_unique<lw::det::Detector>(dir/"det",pool,cpu);
-        if(mode!=LWOCR_DET_ONLY)rec=std::make_unique<lw::rec::Recognizer>(dir/rec_dir(mode),cpu,pool,is_ar(mode),vulkan);
+        if(mode!=LWOCR_DET_ONLY)rec=std::make_unique<lw::rec::Recognizer>(dir/rec_dir(mode),cpu,pool,is_ar(mode),vulkan,cfg.micro_batch);
 #ifdef LWOCR_ENABLE_VULKAN
         if(vulkan){
             graph=std::make_unique<lw::gpu::Graph>(cfg.device_index,cfg.max_workspace_bytes,

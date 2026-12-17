@@ -99,3 +99,23 @@ python tools/perf/run_ab.py --base build/perf-cpu/att.dll --candidate build/perf
 cmake --build build/trace --config Release --target lw_openocr --parallel
 ctest --test-dir build/perf-cpu -C Release --output-on-failure
 ```
+
+## 2026-12-17 | cbed610 后的 x64 整图实验
+
+- 已完成独立 Strict / Fast 构建、显式 AVX2 FMA、DET 卷积归一化融合、同尺寸 CTC 双行合批和窗口计数。官方模型、字符表、分辨率、公开 ABI 不变。默认 Strict，Fast 与双行均关闭。
+- 使用 cmake --build build/<配置> --config Release --parallel 和 ctest --test-dir build/<配置> -C Release --output-on-failure。Strict 和 Fast 各 13/13 通过。pair 的 pair_isolation、rec_boundaries、full_page_parity 3/3 通过。python tools/perf/test_score_receipts.py 2/2 通过。首次 Fast 的线程差异已修正；ABI 样例仅 Fast 跨标量允许 1e-5，实测差 3.73e-8。
+- python tools/perf/run_ab.py --interleave 严格配对 20 页两轮，cbed610 相对 v1.0.0 和 cf37a65 累计 1.369×、1.357×。Fast 对 Strict 1.104×，两轮文本一致，38/40 对存在分数或坐标差异。python tools/perf/score_receipts.py 对 24 张 SROIE 收据测得原文 CER 31.82%、整行 59.16%、匹配 IoU 0.830222，两版本一致。单轮 Fast 1.064×，全部预测最大 REC 分差 0.003856。
+- 未达推广条件。双行按负载调度 0.991×，强制 0.897×，在线 Softmax 原型约 0.29×。GELU 插值未接入，随机纹理窗口零命中略慢。下一步针对 DET stages_2 聚合投影复测缓存分块和线程利用率，补独立中文长行与密集页、业务置信度阈值和跨 CPU 验证。命令、输入、哈希及局限详见 docs/PERFORMANCE.md。
+
+## 2026-12-17 | x64 聚合投影和八查询 Softmax
+
+- DET 分块与动态调度、八路指数和 FP64 归一化均为独立实验选项，预设关闭。新增 det_balance 分层占用、尾差及测试。官方资源和 ABI 未改。
+- cmake --build build/<配置> --config Release --parallel，ctest --test-dir build/<配置> -C Release --output-on-failure，perf-cpu（重建 2c14d59ce219）、tiles、soft 各 13/13 通过。python tools/perf/test_trace_balance.py 2/2 通过。git diff --check 通过。
+- python tools/perf/run_ab.py --interleave 两轮 20 页，上一节 Strict 43facd879fe9 → soft 组合候选 1.189×，40/40 加快，文本一致，峰值工作集 +0.50 MiB。Fast → tiles 1.022×，逐项相同。Fast → soft 1.084×，负载有波动。24 张 SROIE Fast → soft 单轮 1.088×。python tools/perf/score_receipts.py 核对 1503 条预测文字一致，CER、整行准确率不变。详见 PERFORMANCE.md。
+- 未通过默认推广验收。对 Strict 的最大 REC 置信度差 0.00385 左右，需补中文密集页、阈值附近样例及不同 CPU。下一步单独配对 tiles 和 soft 以隔离归因，并复测真实业务集。未运行远端 CI。
+
+## 2026-12-17 | 对比最新 WinForms 体验包的整图实验
+
+- 新增 LWOCR_STREAM_FFN、LWOCR_STREAM_DET、det.residual_projection 统计和逐框比较工具。两开关默认关闭，体验包不变。近似激活在旋转页超出 1e-5 诊断目标，已移除。
+- cmake --build build/ordered --config Release --parallel、ctest --test-dir build/ordered -C Release --output-on-failure 13/13 通过。python tools/perf/test_rec_rounding.py 2/2 通过。run_ab.py --interleave 相对 bbe77c25ae5e 20 页 1.013×、24 张收据 1.031×，逐项一致。score_receipts.py 与 check_rec_rounding.py --max-delta 0 核对 1503 条预测一致。
+- 未达大幅提速目标，收据结束私有内存高 20.5 MiB。下一步评估 REC 跨层调度、矩阵权重流量和线程缓冲保留，独立验证不同 CPU 与中文样本。详细复测步骤见 docs/PERFORMANCE.md。本轮未重新打包、未推送。

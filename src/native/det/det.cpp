@@ -5,6 +5,7 @@
 #endif
 #include "det_schema.inc"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -226,6 +227,42 @@ struct Net {
         const float *mean,*scale,*bias;
         bool relu;
     };
+#if defined(LWOCR_STREAM_DET) && (defined(_M_X64) || defined(__x86_64__))
+    // Complete a strip before eviction. The residual can alias dst: the
+    // projection and normalization are finished in lane-private memory.
+    void pointwise(const T& input,T& out,const Detector::Filter& f,
+                   const Normalization* norm,const float* residual)const{
+        static constexpr int strip=48,panel=128;
+        const int rows=input.n*input.n,ic=f.ic,oc=f.oc;
+        const int panels=(oc+panel-1)/panel;
+        const int jobs=((rows+strip-1)/strip)*panels;
+        std::atomic<int> next{0};
+        det.pool->run(jobs,[&](int,int){
+            alignas(32) float buf[strip*panel];
+            for(;;){
+                const int job=next.fetch_add(1,std::memory_order_relaxed);
+                if(job>=jobs)break;
+                const int begin=(job/panels)*strip,col=(job%panels)*panel;
+                int count=std::min(strip,rows-begin),width=std::min(panel,oc-col);
+                auto src=input.a.data()+begin*ic;
+                // Compare complete FP32 rows, never a hash or approximate value.
+                const bool flat=count>1 && !std::memcmp(src,src+(count-1)*ic,ic*sizeof(float))
+                    && !std::memcmp(src,src+ic,size_t(count-1)*ic*sizeof(float));
+                int m=flat?1:count;
+                rec::avx_project_panel(src,f.values.data()+col*ic,buf,m,ic,ic,0,width,width);
+                if(norm)rec::avx_bn(buf,norm->mean+col,norm->scale+col,norm->bias+col,m,width,norm->relu);
+                for(int i=0;i<count;i++){
+                    int index=(begin+i)*oc+col;
+                    auto dst=out.a.data()+index;
+                    auto row=buf+(flat?0:i*width);
+                    if(residual){
+                        for(int j=0;j<width;j++)dst[j]=row[j]+residual[index+j];
+                    }else std::copy_n(row,width,dst);
+                }
+            }
+        });
+    }
+#endif
     T conv(const T& x,const S& name,int stride=1,const T* offset=nullptr,
            const std::vector<const T*>* sources=nullptr,[[maybe_unused]] const Normalization* norm=nullptr)const{
         LW_SCOPE(offset?"dcn":"conv",name.c_str(),x.n/stride,x.c,stride);
@@ -266,7 +303,22 @@ struct Net {
         const auto& pack=a;
         const bool wide=cpu.avx2();
         int tile=wide && (out.n*out.n)%8==0?8:4;
-        ranges(out.n*out.n/tile,[&](int begin,int end){
+#if defined(LWOCR_STREAM_DET) && (defined(_M_X64) || defined(__x86_64__))
+        if(wide && !sources && !offset && stride==1 && k==1 && oc%16==0 && ic*oc>=32768){
+            pointwise(x,out,filter,norm,nullptr);
+            return out;
+        }
+#endif
+        const int tiles=out.n*out.n/tile;
+#ifdef LWOCR_DET_BLOCKED
+        // Claim whole groups of 24 pixels so the six-row kernel still
+        // handles every full group. Keep patch storage private to the lane.
+        const int lanes=det.pool->size();
+        const bool balance=wide && lanes>1 && tiles>=lanes*48 && k>1 && !sources;
+        const int chunk=std::max(12,tiles/(lanes*12*3)*3);
+        std::atomic<int> cursor{0};
+#endif
+        ranges(tiles,[&](int begin,int end){
         const bool direct=k==1 && !sources && stride==1;
 #if defined(_M_X64) || defined(__x86_64__)
         if(direct && wide && n==oc && n%16==0 && ic*n>=131072){
@@ -278,7 +330,18 @@ struct Net {
         }
 #endif
         V patch(direct?0:tile*m),dst(n==oc?0:tile*n);
+#ifdef LWOCR_DET_BLOCKED
+        for(;;){
+            if(balance){
+                begin=cursor.fetch_add(chunk,std::memory_order_relaxed);
+                if(begin>=tiles)break;
+                end=std::min(begin+chunk,tiles);
+            }
+#endif
         // A 24-row group replaces three 8-row tiles with four 6-row tiles.
+#ifdef LWOCR_TRACE
+        int checked=0,reused=0;
+#endif
         int limit=end*tile;
         int split=begin*tile;
         if(tile==8 && n%16==0)split+=(limit-split)/24*24;
@@ -287,16 +350,23 @@ struct Net {
             // Reuse the preceding normalized output only within this lane.
             // A shift by one stride must match across the entire receptive
             // field of every window. Avoid borders, deformable and concat ops.
+#ifndef LWOCR_DISABLE_WINDOW_REUSE
             if(wide && !sources && !offset && k>1 && r>begin*tile){
                 int y=r/out.n*stride-pad,left=(r%out.n-1)*stride-pad;
                 int span=(rows-1)*stride+k;
                 if(left>=0 && left+stride+span<=x.n && y>=0 && y+k<=x.n){
+#ifdef LWOCR_TRACE
+                    checked+=rows;
+#endif
                     int dy=0;
                     for(;dy<k;dy++){
                         auto src=x.at(y+dy,left);
                         if(std::memcmp(src,src+stride*ic,size_t(span)*ic*sizeof(float)))break;
                     }
                     if(dy==k){
+#ifdef LWOCR_TRACE
+                        reused+=rows;
+#endif
                         auto prev=out.a.data()+(r-1)*oc;
                         for(int l=1;l<=rows;l++)std::copy_n(prev,oc,prev+l*oc);
                         r+=rows;
@@ -304,6 +374,7 @@ struct Net {
                     }
                 }
             }
+#endif
             if(!direct)for(int l=0;l<rows;l++){
                 int y=(r+l)/out.n,j=(r+l)%out.n;
                 // Contiguous NHWC interior windows need one copy per scanline.
@@ -337,6 +408,13 @@ struct Net {
             const float* input=direct?&x.a[r*ic]:patch.data();
             float* output=n==oc?&out.a[r*oc]:dst.data();
 #if defined(_M_X64) || defined(__x86_64__)
+#ifdef LWOCR_FAST_FP32
+            if(rows==6 && norm && n==oc){
+                rec::avx_sixteen_bn(input,pack.data(),output,m,n,norm->mean,norm->scale,norm->bias,norm->relu);
+                r+=rows;
+                continue;
+            }
+#endif
             if(rows==6)rec::avx_sixteen(input,pack.data(),output,m,n);
             else if(rows==8)rec::avx_rows(input,pack.data(),output,m,n,8);
             else
@@ -348,6 +426,13 @@ struct Net {
 #endif
             r+=rows;
         }
+#ifdef LWOCR_TRACE
+        if(checked){LW_SCOPE("det.windows",name.c_str(),checked,reused,limit-begin*tile);}
+#endif
+#ifdef LWOCR_DET_BLOCKED
+            if(!balance)break;
+        }
+#endif
         });
         return out;
     }
@@ -462,6 +547,31 @@ struct Net {
         auto append=[&](const T& input){
             LW_SCOPE("det.slice",name.c_str(),input.n*input.n,input.c,out.c);
             if(input.n!=out.n || offset+input.c>filter.ic)throw std::logic_error("aggregation shape");
+#ifdef LWOCR_DET_BLOCKED
+            // Each lane owns a disjoint output rectangle. All channel
+            // slices finish in order before the next feature map is computed.
+            if(out.c>=256 && det.pool->size()>1){
+                const int rows=input.n*input.n;
+                const int panels=out.c/16;
+                const int stripes=std::min(det.pool->size(),out.c/64);
+                constexpr int strip=192;
+                const int jobs=((rows+strip-1)/strip)*stripes;
+                std::atomic<int> next{0};
+                det.pool->run(jobs,[&](int,int){
+                    for(;;){
+                        const int job=next.fetch_add(1,std::memory_order_relaxed);
+                        if(job>=jobs)break;
+                        const int begin=job/stripes*strip;
+                        const int stripe=job%stripes;
+                        const int col=(panels*stripe/stripes)*16;
+                        const int limit=(panels*(stripe+1)/stripes)*16;
+                        rec::avx_project_panel(input.a.data()+begin*input.c,
+                            filter.values.data()+col*filter.ic,out.a.data()+begin*out.c+col,
+                            std::min(strip,rows-begin),input.c,filter.ic,offset,out.c,limit-col);
+                    }
+                });
+            }else
+#endif
             ranges(input.n*input.n,[&](int begin,int end){
                 rec::avx_project_slice(input.a.data()+begin*input.c,filter.values.data(),
                     out.a.data()+begin*out.c,end-begin,input.c,filter.ic,offset,out.c);
@@ -507,6 +617,10 @@ struct Net {
             auto mean=get(prefix+"bn3.running_mean").data();
             auto scale=get(prefix+"bn3.weight").data();
             auto bias=get(prefix+"bn3.bias").data();
+#ifdef LWOCR_STREAM_DET
+            const Normalization norm{mean,scale,bias,false};
+            pointwise(y,x,f,&norm,x.a.data());
+#else
             ranges(x.n*x.n,[&](int begin,int end){
                 constexpr int strip=48;
                 V tile(strip*x.c);
@@ -519,6 +633,7 @@ struct Net {
                     for(int j=0;j<count*x.c;j++)dst[j]+=tile[j];
                 }
             });
+#endif
             return;
         }
 #endif
@@ -532,6 +647,19 @@ struct Net {
             auto reduced=reduce(x,q,s);
             if(!b)x=T(0,0);
             reduced=bn(std::move(reduced),q+".aggregation.0.bn");
+#if defined(LWOCR_STREAM_DET) && (defined(_M_X64) || defined(__x86_64__))
+            if(b && cpu.avx2()){
+                const S op=q+".aggregation.1";
+                const auto& f=det.filters.at(op+".conv.weight");
+                if(f.k==1 && f.ic==reduced.c && f.oc==x.c && f.oc%16==0 && reduced.n==x.n){
+                    LW_SCOPE("det.residual_projection",op.c_str(),x.n*x.n,f.ic,f.oc);
+                    const Normalization norm{get(op+".bn.running_mean").data(),
+                        get(op+".bn.weight").data(),get(op+".bn.bias").data(),true};
+                    pointwise(reduced,x,f,&norm,x.a.data());
+                    continue;
+                }
+            }
+#endif
             auto y=block(reduced,q+".aggregation.1");
             if(b)add(y,x);
             x=std::move(y);

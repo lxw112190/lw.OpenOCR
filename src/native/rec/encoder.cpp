@@ -142,6 +142,52 @@ static void residual(Vec& x,const Vec& y) {
     for(size_t i=0;i<x.size();++i) x[i]+=y[i];
 }
 
+#if defined(LWOCR_STREAM_FFN) && (defined(_M_X64) || defined(__x86_64__))
+// Tile both token and hidden dimensions. Every reduction consumes hidden
+// channels in increasing order. Scratch never grows with the line width.
+void Encoder::feed_forward(Vec& x,const Vec& z,const std::string& name,int c,int hidden,
+                           bool gated) const {
+    const int rows=int(x.size()/c);
+    LW_SCOPE("rec.ffn",name.c_str(),rows,c,hidden);
+    const float* up=param(name+(gated?".mlp.w1.weight":".pw1.weight")).data();
+    const float* other=gated?param(name+".mlp.w3.weight").data():nullptr;
+    const float* down=param(name+(gated?".mlp.w2.weight":".pw2.weight")).data();
+    const float* b1=gated?nullptr:param(name+".pw1.bias").data();
+    const float* b2=gated?nullptr:param(name+".pw2.bias").data();
+    constexpr int strip=48,panel=128;
+    const int tasks=(rows+strip-1)/strip;
+    auto run=[&](int lane,int lanes){
+        thread_local Vec scratch;
+        scratch.resize(strip*(2*panel+c));
+        float* gate=scratch.data();
+        float* val=gate+strip*panel;
+        float* sum=val+strip*panel;
+        for(int task=lane;task<tasks;task+=lanes){
+            int first=task*strip,m=std::min(rows-first,strip);
+            const float* src=z.data()+first*c;
+            for(int j=0;j<hidden;j+=panel){
+                avx_project_slice(src,up+j*c,gate,m,c,c,0,panel);
+                if(gated){
+                    avx_project_slice(src,other+j*c,val,m,c,c,0,panel);
+                    avx_swiglu(gate,val,m*panel);
+                }else{
+                    for(int i=0;i<m;i++)for(int k=0;k<panel;k++){
+                        float v=gate[i*panel+k]+b1[j+k];
+                        gate[i*panel+k]=0.5f*v*(1.f+std::erf(v*0.7071067811865475f));
+                    }
+                }
+                avx_project_slice(gate,down,sum,m,panel,hidden,j,c);
+            }
+            auto dst=x.data()+first*c;
+            if(b2)for(int i=0;i<m;i++)for(int k=0;k<c;k++)sum[i*c+k]+=b2[k];
+            for(int i=0;i<m*c;i++)dst[i]+=sum[i];
+        }
+    };
+    if(pool && pool->available())pool->run(tasks,run);
+    else run(0,1);
+}
+#endif
+
 void Encoder::local(Vec& x,const std::string& name,int h,int w,int c,WorkerScratch& tmp) const {
     auto& z=tmp.z;
     z.resize(x.size());
@@ -150,8 +196,10 @@ void Encoder::local(Vec& x,const std::string& name,int h,int w,int c,WorkerScrat
         const auto& a=param(name+".dwconv.weight");
         const auto& b=param(name+".dwconv.bias");
 #if defined(_M_X64) || defined(__x86_64__)
-        if(cpu.avx2() && c%32==0)
-            avx_local(x.data(),a.data(),b.data(),z.data(),h,w,c);
+        if(cpu.avx2() && c%32==0){
+            for(size_t base=0;base<x.size();base+=h*w*c)
+                avx_local(x.data()+base,a.data(),b.data(),z.data()+base,h,w,c);
+        }
         else
 #endif
         for(int y=0;y<h;++y) for(int j=0;j<w;++j) for(int k=0;k<c;++k) {
@@ -163,6 +211,9 @@ void Encoder::local(Vec& x,const std::string& name,int h,int w,int c,WorkerScrat
         }
     }
     norm(z,name+".norm",c,true);
+#if defined(LWOCR_STREAM_FFN) && (defined(_M_X64) || defined(__x86_64__))
+    if(cpu.avx2())return feed_forward(x,z,name,c,c*4,false);
+#endif
     auto& expanded=tmp.gate;
     expanded=linear(z,name+".pw1",c,c*4,true,std::move(expanded));
     {
@@ -178,13 +229,15 @@ Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int str
     const auto& a=param(name+".conv.weight");
     const auto& b=param(name+".conv.bias");
     int oc=c+128;
-    Vec z((h/stride)*w*oc);
+    const int images=int(x.size()/(h*w*c));
+    Vec z(images*(h/stride)*w*oc);
 #if defined(_M_X64) || defined(__x86_64__)
     if(cpu.avx2()){
         // The two downsample layers have 1152/2304 inputs per row.
         // Gather in the original channel-major order, retaining one strip.
         constexpr int strip=24;
         Vec patch(strip*c*9);
+        for(int image=0;image<images;image++)
         for(int base=0;base<h/stride*w;base+=strip){
             int count=std::min(strip,h/stride*w-base);
             for(int i=0;i<count;i++){
@@ -195,12 +248,12 @@ Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int str
                     if(r<0 || r>=h || col<0 || col>=w){
                         for(int k=0;k<c;k++)dst[k*9+t]=0;
                     }else{
-                        auto src=x.data()+(r*w+col)*c;
+                        auto src=x.data()+((image*h+r)*w+col)*c;
                         for(int k=0;k<c;k++)dst[k*9+t]=src[k];
                     }
                 }
             }
-            auto dst=z.data()+base*oc;
+            auto dst=z.data()+(image*(h/stride)*w+base)*oc;
             avx_project_slice(patch.data(),a.data(),dst,count,c*9,c*9,0,oc);
             for(int i=0;i<count;i++)for(int k=0;k<oc;k++)dst[i*oc+k]+=b[k];
         }
@@ -238,6 +291,7 @@ Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int str
 // One probability row at a time, no N by N workspace.
 void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScratch& tmp) const {
     int n=h*w;
+    const int tokens=int(x.size()/c);
     auto& z=tmp.z;
     z=x;
     norm(z,name+".norm1",c);
@@ -256,8 +310,8 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
             }
             return table;
         }();
-        for(int i=0;i<n;++i) for(int pair=0;pair<16;++pair) {
-            int pos=pair<8?i/w:i%w;
+        for(int i=0;i<tokens;++i) for(int pair=0;pair<16;++pair) {
+            int pos=pair<8?(i%n)/w:i%w;
             float cs,sn;
             if(cpu.packed() && pos<160){
                 auto rot=rotations[pos*8+pair%8];
@@ -278,6 +332,11 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
     }
     {
         LW_SCOPE("attention",name.c_str(),n,32,c);
+        // Projections share the flattened token dimension. The attention
+        // matrix and both spatial axes restart at each image boundary.
+        for(int start=0;start<tokens;start+=n){
+        const float* qbase=qkv.data()+start*3*c;
+        float* output=z.data()+start*c;
 #if defined(_M_X64) || defined(__x86_64__)
         if(cpu.avx2() && n%8==0){
             auto heads=[&](int lane,int lanes){
@@ -289,16 +348,16 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
                 float* dots=values+32*n;
                 for(int head=32*lane;head<c;head+=32*lanes){
                     for(int j=0;j<n;j++){
-                        auto k=qkv.data()+j*3*c+c+head;
+                        auto k=qbase+j*3*c+c+head;
                         std::copy_n(k,32,keys+j*32);
                         std::copy_n(k+c,32,values+j*32);
                     }
                     for(int i=0;i<n;i+=8){
                         {
                             LW_SCOPE("attention.qk");
-                            avx_qk8(qkv.data()+i*3*c+head,3*c,keys,dots,n);
+                            avx_qk8(qbase+i*3*c+head,3*c,keys,dots,n);
                         }
-                        avx_attention8(dots,values,z.data()+i*c+head,n,c);
+                        avx_attention8(dots,values,output+i*c+head,n,c);
                     }
                 }
             };
@@ -309,9 +368,9 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
         {
         Vec scores(n);
         for(int i=0;i<n;++i) for(int head=0;head<c;head+=32) {
-            auto q=qkv.data()+i*3*c+head;
+            auto q=qbase+i*3*c+head;
             for(int j=0;j<n;++j) {
-                auto k=qkv.data()+j*3*c+c+head;
+                auto k=qbase+j*3*c+c+head;
                 float dot=0;
                 for(int d=0;d<32;++d) dot+=q[d]*k[d];
                 scores[j]=dot/std::sqrt(32.f);
@@ -319,13 +378,14 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
             float peak=*std::max_element(scores.begin(),scores.end());
             double total=0;
             for(float& v:scores) total+=(v=std::exp(v-peak));
-            float* dst=z.data()+i*c+head;
+            float* dst=output+i*c+head;
             std::fill_n(dst,32,0.f);
             for(int j=0;j<n;++j) {
-                auto v=qkv.data()+j*3*c+2*c+head;
+                auto v=qbase+j*3*c+2*c+head;
                 float prob=float(scores[j]/total);
                 for(int d=0;d<32;++d) dst[d]+=prob*v[d];
             }
+        }
         }
         }
     }
@@ -334,6 +394,9 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
     z=x;
     norm(z,name+".norm2",c);
     int hidden=c==256?640:1024;
+#if defined(LWOCR_STREAM_FFN) && (defined(_M_X64) || defined(__x86_64__))
+    if(cpu.avx2())return feed_forward(x,z,name,c,hidden,true);
+#endif
     auto& gate=tmp.gate;
     gate=linear(z,name+".mlp.w1",c,hidden,false,std::move(gate));
     auto& value=tmp.value;
@@ -351,13 +414,16 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
     residual(x,z);
 }
 
-Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono::steady_clock::time_point* head_start,bool visual) const {
-    if(h<2||h>16||h%2||w<1||w>160||input.size()!=size_t(h*w*128))
+Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono::steady_clock::time_point* head_start,bool visual,int batch) const {
+    if(batch!=1 && (batch!=2 || !cpu.avx2() || visual || trace))
+        throw std::invalid_argument("invalid CTC micro batch");
+    if(h<2||h>16||h%2||w<1||w>160||input.size()!=size_t(batch*h*w*128))
         throw std::invalid_argument("invalid stem shape");
     int c=128;
     WorkerScratch tmp;
     Vec x(input.size());
-    for(int i=0;i<h*w;++i) for(int j=0;j<c;++j) x[i*c+j]=input[j*h*w+i];
+    for(int image=0;image<batch;image++)for(int i=0;i<h*w;++i)for(int j=0;j<c;++j)
+        x[(image*h*w+i)*c+j]=input[(image*c+j)*h*w+i];
     auto dump=[&](const std::string& key) {
         if(!trace) return;
         Vec nchw(x.size());
@@ -384,10 +450,11 @@ Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono
     if(head_start) *head_start=std::chrono::steady_clock::now();
     if(visual)return x;
     LW_SCOPE("ctc");
-    Vec pooled(w*c);
-    for(int i=0;i<w*c;++i) {
-        for(int j=0;j<h;++j) pooled[i]+=x[j*w*c+i];
-        pooled[i]/=h;
+    Vec pooled(batch*w*c);
+    for(int image=0;image<batch;image++)for(int i=0;i<w*c;++i) {
+        auto& value=pooled[image*w*c+i];
+        for(int j=0;j<h;++j) value+=x[(image*h+j)*w*c+i];
+        value/=h;
     }
     auto head=linear(pooled,"encoder.last_stage_layer.last_conv",384,256,false);
     for(auto& v:head) v=v*std::clamp(v+3.f,0.f,6.f)/6.f;

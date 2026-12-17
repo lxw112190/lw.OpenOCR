@@ -204,6 +204,8 @@ def main():
     ap.add_argument("--interleave", action="store_true",
                     help="alternate engines per input with two resident child processes")
     ap.add_argument("--child", choices=["base", "candidate"])
+    ap.add_argument("--diagnose-rounding", action="store_true",
+                    help="experimental only: require exact repeats per DLL, record cross-DLL differences")
     args = ap.parse_args()
     if min(args.rounds, args.iterations, args.batch) < 1 or args.warmup < 0:
         ap.error("invalid sample count")
@@ -212,7 +214,7 @@ def main():
         print(json.dumps(report, allow_nan=False))
         return
     args.output.mkdir(parents=True, exist_ok=False)
-    reference, hashes, rows = None, {}, []
+    reference, hashes, rows, outputs, differences = None, {}, [], {}, []
     for n in range(args.rounds):
         pair = {}
         names = ["base", "candidate"] if n%2 == 0 else ["candidate", "base"]
@@ -226,13 +228,25 @@ def main():
             report = pair[name] = json.loads(path.read_bytes())
             if hashes.setdefault(name, report["dll_sha256"]) != report["dll_sha256"]:
                 raise ValueError("DLL changed")
-            identity = [report["config"], [(v["input"],v["items"]) for v in report["results"]]]
+            items = [v["items"] for v in report["results"]]
+            if outputs.setdefault(name, items) != items:
+                raise ValueError(f"output changed across rounds: {path}")
+            identity = [report["config"], [v["input"] for v in report["results"]]]
+            if not args.diagnose_rounding:
+                identity.append(items)
             if reference is not None and reference != identity:
                 raise ValueError(f"configuration or exact OCR output mismatch, inspect {path}")
             reference = identity
         for a, b in zip(pair["base"]["results"], pair["candidate"]["results"]):
+            if a["items"] != b["items"]:
+                differences.append(dict(round=n, image=a["input"][0],
+                                        counts=[len(a["items"]), len(b["items"])],
+                                        text_changed=[r[2] for r in a["items"]] != [r[2] for r in b["items"]]))
             rows.append([n, a["input"][0], a["p50"], b["p50"], a["p50"]/b["p50"]])
             print(*rows[-1], flush=True)
+    if args.diagnose_rounding:
+        (args.output/"differences.json").write_text(json.dumps(differences, indent=2), encoding="utf8")
+        print(f"DIAGNOSTIC ONLY: {len(differences)}/{len(rows)} nonidentical pairs")
     import csv
     with (args.output/"summary.csv").open("w", newline="", encoding="utf8") as out:
         csv.writer(out).writerows([["round","image","base_ms","candidate_ms","speedup"], *rows])

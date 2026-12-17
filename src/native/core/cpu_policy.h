@@ -15,9 +15,15 @@ inline CpuFeatures cpu_features() {
     __cpuid(regs,1);
     // OSXSAVE and AVX must both be present before XGETBV is legal.
     if((regs[2]&0x18000000)!=0x18000000 || (_xgetbv(0)&6)!=6)return {true,false};
+#ifdef LWOCR_FAST_FP32
+    if(!(regs[2] & (1<<12)))return {true,false};
+#endif
     __cpuidex(regs,7,0);
     return {true,(regs[1]&32)!=0};
 #elif defined(__x86_64__)
+#ifdef LWOCR_FAST_FP32
+    if(!__builtin_cpu_supports("fma"))return {true,false};
+#endif
     return {true,!!__builtin_cpu_supports("avx2")};
 #else
     return {false,false};

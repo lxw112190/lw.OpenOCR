@@ -177,3 +177,194 @@ python tools/perf/run_ab.py --base build/perf-cpu/att.dll --candidate build/perf
 cmake --build build/trace --config Release --target lw_openocr --parallel
 ctest --test-dir build/perf-cpu -C Release --output-on-failure
 ```
+
+## 2026-12-17 | x64 Strict FP32 与 Fast FP32 实验
+
+### 配对基准
+
+Windows 10 19045，Ryzen 7 7735H，VS 2022 MSVC 19.40，Release x64，8 线程，CPU AUTO，完整 DET + CTC。沿用官方权重、字符表和分辨率。所有历史 DLL 的 SHA-256 均在启动前核对。v1.0.0 指向 9b178f3。使用 tools/perf/fixtures.py 的 20 页（含空白页和合成页），每轮两个模型进程同时驻留、串行执行。各进程首图冷调用一次不计入，逐页各测一次，交替先后，第二轮交换次序。以下各行独立采样，不能把不同行的绝对时间直接相除。耗时为 40 次生产 C ABI 调用的累计秒数，峰值工作集为两轮进程峰值的均值。
+
+| 配对 | 前 → 后 s | DET s | 累计速度比 | 逐对速度比中位数 | 加快次数 | 峰值 WS MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| v1.0.0 → cbed610 | 105.169 → 76.849 | 61.105 → 40.550 | 1.369× | 1.340× | 40/40 | 531.2 → 398.4 |
+| cf37a65 → cbed610 | 107.337 → 79.104 | 60.704 → 41.549 | 1.357× | 1.343× | 40/40 | 446.4 → 397.8 |
+| Strict → Fast | 62.449 → 56.575 | 34.258 → 30.612 | 1.104× | 1.104× | 40/40 | 398.8 → 398.9 |
+| Strict → 强制双行 | 60.759 → 67.770 | 33.398 → 33.541 | 0.897× | 0.919× | 5/40 | 398.5 → 399.7 |
+| Strict → 按负载双行 | 66.858 → 67.445 | 36.231 → 36.340 | 0.991× | 0.990× | 17/40 | 399.3 → 398.0 |
+
+历史两组每轮 283 条记录的内容、分数、顺序、坐标逐项一致。Fast 20 页中 19 页存在分数或坐标差异，两轮文本均一致。Fast 每个 DLL 内部重复输出仍必须完全相同。结束私有内存 Strict 180.45 MiB、Fast 182.21 MiB。Fast 只在单独构建中启用，未改变公开 ABI 和默认选项。实验结果受本机负载和频率影响，不推断生产 p95。
+
+### 真实收据
+
+取 [ICDAR 2019 SROIE 标注数据镜像](https://github.com/zzzDavid/ICDAR-2019-SROIE/tree/27be4271b251c256f695acbade9a801bffe85994/data) 编号 000–023，校验 Git blob 哈希后转 RGB PPM，图片与标注仅留在忽略目录。该子集主要是英文和数字，属于公开训练数据的开发评估，未作独立中文测试集。未使用任何模型预测填充标注。
+
+每页用真实 14 点预测多边形对标注四边形算 IoU，阈值 0.5。优先最大化一对一匹配数，再最大化总 IoU。端到端 CER 用匹配文本编辑距离、漏检字符删除数和多检字符插入数之和除以标注字符数，不受结果排序影响。整行准确率用完全一致的匹配框数除以全部标注框数。原文保留大小写、空格、标点，另列 casefold 统计。
+
+| 24 张收据，单轮交替 | Strict | Fast |
+|---|---:|---:|
+| 总耗时 | 70.920 s | 66.652 s |
+| 峰值 WS | 498.9 MiB | 497.4 MiB |
+| 标注 / 检出 / 匹配 | 1430 / 1503 / 1316 | 1430 / 1503 / 1316 |
+| 匹配框平均 IoU | 0.830222 | 0.830222 |
+| 漏检 IoU 计 0 的均值 | 0.764036 | 0.764036 |
+| 原文 CER | 4792/15060 = 31.82% | 31.82% |
+| 原文整行准确率 | 846/1430 = 59.16% | 59.16% |
+| casefold CER | 2372/15060 = 15.75% | 15.75% |
+| casefold 整行准确率 | 1087/1430 = 76.01% | 76.01% |
+
+Fast 21/24 页加快，累计速度比 1.064×，逐页中位数 1.078×。共同匹配标注上的 REC 置信度绝对差均值 0.00000567、最大 0.000573，DET 均值 0.00000102、最大 0.0000268。对全部预测再做一次跨版本空间匹配，1503 个框无增删、文本相同，最小 IoU 0.999993，最大 REC 分差 0.003856。Strict 在该集合与 cbed610 逐项一致。单轮和单一语种分布不足以支持默认切换，需要补充独立中文、长行、密集页、业务阈值和更多 CPU 复测。
+
+### 计算路径
+
+- Strict 使用显式分离的 FP32 乘加。Fast 要求 AVX2、FMA 和 OS 向量状态支持，缺少 FMA 时 AUTO 回退 SSE2，显式 AVX2 请求失败。仅对 SIMD 内核显式使用 FMA，包括 6×16 GEMM、分段投影、深度卷积、检测头、QK、PV 和归一化。普通 DET 六行块在寄存器中完成卷积、BN、可选 ReLU 后写回。没有全局 fast-math。首次 Fast 的尾块仍使用分离乘加，导致 1/4 线程结果不同，已对齐 avx_bn 和融合路径的舍入方式并重测。表中只列修复后的 Fast。
+- REC 合批单独开关，限 AVX2 CPU CTC、同一逻辑批、完全同尺寸、micro_batch ≥ 2。两图分别预处理和执行 stem，合并 token 做线性投影、MLP、CTC 大词表投影。深度卷积和下采样重置空间边界，RoPE 位置重启，QK、Softmax、PV 和 CTC 解码各自独立。10×28、8×32、8×160 的两种不同特征交换顺序逐项比较全部 logits。强制配对加剧尾部等待的风险，调度实验按 token 数和平方项估算各线程队列负载，任务少于线程数或预计最慢线程变慢时用单行。估算权重为启发式，非硬件标定。另测同图复制 16 行的 CTC，双行两轮速度比分别为 0.743× 和 1.248×，方向相反，无稳定收益。
+- 商品页独立 trace 的 stages_2.blocks.2 和 blocks.1 的 aggregation.0 分段投影分别 56.7 和 50.4 ms，stages_1 聚合 40.2 ms，stages_1 DCN 35.4 ms。Fast 直接覆盖这些聚合的宽投影内核。墙钟为同层事件并集，嵌套项不可相加。
+- 单独的 attention_experiment 在 Strict 模式做 7 轮交替微基准。65536 个正态输入的 GELU 插值表速度比 1.848×，最大绝对差 2.83e-7。64-key 分块的 Online Softmax 原型复用 AVX2 QK，标量加权累加，长度 128/280/640/1280 速度比 0.291/0.288/0.292/0.289×，最大绝对差不超过 1.94e-7。只代表该原型，不能推广到向量化的在线算法。两种原型均未接入 DLL。
+
+### 重复窗口
+
+独立计时比较关闭与开启复用的 Strict DET。每轮冷调用后每页预热 1 次，测 3 次取中位数，共 2 轮。命中率来自另一次插桩构建，按输出位置加权，分母仅含通过边界条件、参与逐字节检查的 3,735,364 个位置。随机纹理为固定种子的合成压力图。
+
+| 输入 | 命中数 | 命中率 | 两轮关闭/开启速度比 |
+|---|---:|---:|---:|
+| 512×512 白页 | 3,065,194 | 82.06% | 1.203× / 1.208× |
+| 1600×1600 随机 RGB | 0 | 0% | 0.981× / 0.982× |
+| 500×500 商品页 | 1,171,432 | 31.36% | 1.021× / 1.025× |
+
+保留原策略。零命中时有检查成本，后续再验证按层采样关闭是否值得。
+
+
+### 本轮复测方法
+
+独立 build 子目录，全部开关默认 OFF。历史库由各自提交的原始 Release 构建保存，路径见命令。计时前确认输出目录尚不存在。run_ab 默认要求两个版本逐项一致；仅 Fast 的诊断运行显式使用 --diagnose-rounding，将差异写入 differences.json，并继续核对两边的模型配置、输入与各自重复输出。诊断执行成功不代表精度验收。
+
+```powershell
+python tools/model/verify.py --runtime-only --full --ar
+cmake -S . -B build/perf-cpu -G "Visual Studio 17 2022" -A x64 -DLWOCR_ENABLE_VULKAN=OFF
+cmake -S . -B build/fast -G "Visual Studio 17 2022" -A x64 -DLWOCR_FAST_FP32=ON
+cmake -S . -B build/pair -G "Visual Studio 17 2022" -A x64 -DLWOCR_REC_PAIR=ON
+cmake -S . -B build/forced -G "Visual Studio 17 2022" -A x64 -DLWOCR_REC_PAIR=ON -DLWOCR_FORCE_PAIR=ON
+cmake -S . -B build/plain -G "Visual Studio 17 2022" -A x64 -DLWOCR_DISABLE_WINDOW_REUSE=ON
+foreach($dir in 'perf-cpu','fast','pair','forced','plain'){
+  cmake --build build/$dir --config Release --parallel
+  if($LASTEXITCODE){exit 1}
+}
+cmake --build build/perf-cpu --config Release --target attention_experiment
+build/perf-cpu/Release/attention_experiment.exe
+ctest --test-dir build/perf-cpu -C Release --output-on-failure
+ctest --test-dir build/fast -C Release --output-on-failure
+ctest --test-dir build/pair -C Release -R 'pair_isolation|rec_boundaries|full_page_parity' --output-on-failure
+
+$strict='build/perf-cpu/Release/lw_openocr.dll'
+$fast='build/fast/Release/lw_openocr.dll'
+$pair='build/pair/Release/lw_openocr.dll'
+$old='build/perf-cpu/cbed610.dll'
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+$opts='--mode','full','--interleave','--threads','8','--warmup','0','--iterations','1','--rounds','2'
+python tools/perf/run_ab.py @opts --base build/perf-base/Release/lw_openocr.dll --candidate $old --output build/hist-v1 $pages
+python tools/perf/run_ab.py @opts --base build/perf-cpu/cf37a65.dll --candidate $old --output build/hist-cf37a65 $pages
+python tools/perf/run_ab.py @opts --base $strict --candidate $fast --diagnose-rounding --output build/end-fast $pages
+python tools/perf/run_ab.py @opts --base $strict --candidate $pair --output build/end-pair $pages
+python tools/perf/run_ab.py @opts --base $strict --candidate build/forced/Release/lw_openocr.dll --output build/check-pair $pages
+python tools/perf/run_ab.py --base $strict --candidate $pair --threads 8 --mode ctc --batch 16 --interleave --rounds 2 --warmup 1 --iterations 3 --output build/same16 build/perf-input/normal.ppm
+
+python -c "import random,pathlib; pathlib.Path('build/texture.ppm').write_bytes(b'P6\n1600 1600\n255\n'+random.Random(372).randbytes(1600*1600*3))"
+python tools/perf/run_ab.py --base build/plain/Release/lw_openocr.dll --candidate $strict --mode det --threads 8 --interleave --rounds 2 --warmup 1 --iterations 3 --output build/window-test build/perf-input/page-01.ppm build/texture.ppm build/page/page.ppm
+# Follow the trace build instructions above, use --mode det and inspect windows per layer.
+# Optional evaluation dependencies: Pillow, scipy, numpy, shapely>=2.
+python tools/perf/prepare_receipts.py build/sroie --pages 24
+$receipts=(Get-ChildItem build/sroie/*.ppm).FullName
+python tools/perf/run_ab.py --base $strict --candidate $fast --mode full --threads 8 --interleave --rounds 1 --warmup 0 --iterations 1 --diagnose-rounding --output build/final-real $receipts
+python tools/perf/score_receipts.py build/final-real/0-base.json build/final-real/0-candidate.json build/sroie
+python tools/perf/test_score_receipts.py
+```
+
+历史 DLL 哈希前缀依次为 3ca7335331bc、441c050bde7a、44aba4933dae。最终 Strict 与 Fast 分别为 43facd879fe9 和 6967a8c0083e。强制双行实测使用加入自适应逻辑前的实验构建，窗口实验使用加入调度器前的 Strict。原始 JSON 保存于本机 build 下，不纳入 Git。
+
+ABI 测试中 Fast AVX2 与强制标量的置信度绝对差为 3.73e-8。仅该跨指令集的 Fast 比较使用与 REC parity 相同的 1e-5 绝对容差，文本仍须相同。Strict 和同指令集跨线程仍要求分数精确一致。此容差只用于该 ABI 用例，不代表收据数据的最大偏差。
+
+## 2026-12-17 | DET 二维分块、动态调度与 REC Softmax
+
+基线为上一节 Fast DLL 6967a8c0083e。下列实验开关默认均关闭。工作机、模型、8 线程和输入沿用上一节。计时均使用未插桩 Release。不要把两次独立配对的速度比相乘。
+
+- LWOCR_DET_BLOCKED 在 AVX2 多线程执行中将大聚合层按每 192 行、至少 64 输出通道分块，以 16 通道为单位分配列。保留输入通道的累加次序，每次处理 6 行，末尾用 4/2/1 行收尾。普通及可变形大卷积按 24 像素组动态领取任务，保留每线程私有 patch。窗口复用不跨任务边界。
+- 分步预实验（DET，2 轮配对）中，单独二维切分对原 Fast 在 page-00/07/18 六次速度比 1.012–1.023×；加入动态调度后对单独切分在这三页及 texture.ppm 八次速度比 1.004–1.032×。这是合并模板前的实验 DLL。
+- 新增 summarize_trace.py 的 det_balance。occupancy = 各 lane 的 worker 区间总长 / (parallel 墙钟 × 配置线程数)，包含调用者，不代表硬件利用率。mean_tail_ms 是每次派发中各参与线程距最晚结束的平均时间，再按层累加，不是可直接节约的时间。商品页单次插桩（两项开关均指 DET 分块与 Fast FP32，未开新 Softmax）中，conv、det.slice、dcn 占用分别为 86.5%、96.2%、96.4%，累计平均尾差为 45.95、4.90、1.44 ms。REC 旧 trace 的跨行占用 91%–96%，后续更应关注计算核。
+- LWOCR_FAST_SOFTMAX 仅允许与 Fast FP32 同时编译。AVX2 八查询注意力在减去各自峰值后按分拆的 ln(2) 归约，用八阶多项式和 FMA 计算指数，合并指数与 FP64 分母累加，FP64 取倒数后相乘。超出 [-80,0] 的向量回退 std::exp。仅此实验允许概率近似，未改公共 exp、SwiGLU 或默认 Attention。单元测试逐查询核对概率、归一化、PV 和写入边界，QK 保留精确比较。
+
+| 20 页，2 轮 | Fast → 候选累计 s | DET s | 累计速度比 | 逐对中位数 | 加快次数 | 峰值 WS MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| DET 分块+调度 e4b5d7499bb3 | 69.194 → 67.737 | 36.666 → 35.166 | 1.022× | 1.022× | 37/40 | 398.41 → 398.46 |
+| 上述组合再开 Softmax bbe77c25ae5e | 83.355 → 76.884 | 44.584 → 41.791 | 1.084× | 1.073× | 39/40 | 399.19 → 398.21 |
+
+第一组逐项完全相同。第二组 24/40 对有数值差异，文本一致。第二组 Fast 两轮分别为 34.96、48.39 秒，有明显波动，最后一对速度比 1.53×。不能把组合结果全部归因于 Softmax。
+
+直接配对上一节 Strict 43facd879fe9 和组合候选 bbe77c25ae5e，20 页两轮 61.792 → 51.979 s，DET 33.857 → 27.920 s，累计 1.189×（耗时下降 15.88%），逐对中位数 1.188×，40/40 加快，峰值工作集 398.71 → 399.21 MiB。38/40 对有数值差异，0 对文本变化。Strict 使用本轮修改前保存的 DLL，后续默认构建回归单独执行。
+
+24 张 SROIE 收据单轮，上一节 Fast → 组合候选 77.991 → 71.694 s，累计 1.088×，中位数 1.082×，24/24 加快，峰值工作集 496.66 → 494.61 MiB。1,503 个预测一一对应，框 IoU 全为 1，文字相同，最大 REC 分差 5.61e-6 以内。另对上一节 Strict 原始结果离线比对（不跨轮比较时间），所有预测的最小 IoU 0.999993，最大 REC 分差 0.003851 以内，文本相同。三者原文 CER 4792/15060、整行 846/1430、标注匹配 1316/1430、匹配 IoU 0.830222。数据覆盖有限，置信度阈值附近仍可能改变业务结果。保持默认关闭。
+
+复测命令沿用前节输入、$strict、$fast、$opts、$pages、$receipts。先保存上一节 DLL，使用空输出目录。
+
+```powershell
+foreach($dir in 'tiles','soft'){
+  $enable=if($dir -eq 'soft'){'ON'}else{'OFF'}
+  cmake -S . -B build/$dir -G "Visual Studio 17 2022" -A x64 -DLWOCR_ENABLE_VULKAN=OFF -DLWOCR_FAST_FP32=ON -DLWOCR_DET_BLOCKED=ON "-DLWOCR_FAST_SOFTMAX=$enable"
+  cmake --build build/$dir --config Release --parallel
+  ctest --test-dir build/$dir -C Release --output-on-failure
+}
+$soft='build/soft/Release/lw_openocr.dll'
+python tools/perf/run_ab.py @opts --base $fast --candidate build/tiles/Release/lw_openocr.dll --output build/tiles-full $pages
+python tools/perf/run_ab.py @opts --base $fast --candidate $soft --diagnose-rounding --output build/soft-full $pages
+python tools/perf/run_ab.py @opts --base $strict --candidate $soft --diagnose-rounding --output build/strict-soft $pages
+python tools/perf/run_ab.py --base $fast --candidate $soft --threads 8 --mode full --interleave --rounds 1 --warmup 0 --iterations 1 --diagnose-rounding --output build/soft-real $receipts
+python tools/perf/score_receipts.py build/soft-real/0-base.json build/soft-real/0-candidate.json build/sroie
+python tools/perf/score_receipts.py build/final-real/0-base.json build/soft-real/0-candidate.json build/sroie
+python tools/perf/test_trace_balance.py
+```
+
+## 2026-12-17 | 整图执行路径联调
+
+比较对象固定为上一轮 WinForms 体验包中的 bbe77c25ae5e（Fast FP32 + DET_BLOCKED + FAST_SOFTMAX），没有改动模型、字符表、分辨率、ABI 或发行默认值。以同机 8 线程 full CTC 的逐页交替结果决定去留。20 页两轮，SROIE 24 页一轮，冷调用一次，warmup 0，iterations 1。不同记录的绝对时间不能横向相除。
+
+### 依据与改动
+
+- 本地 lw.PPOCR.C 3715c0e 的 avx2_nhwc_pointwise.c、avx2_nhwc_dense.c 和 ocr.c 采用输出通道分块、激活与残差后处理及分行调度。OpenOCR 已按官方形状分组，因此保留本项目的输入和行顺序。另参考 [PaddleOCR 按宽高比排序](https://github.com/PaddlePaddle/PaddleOCR/blob/main/tools/infer/predict_rec.py)、[oneDNN x64 BRGEMM 分块与后处理](https://github.com/uxlfoundation/oneDNN/blob/main/src/cpu/x64/brgemm/brgemm.hpp)、[TorchInductor 的线程与缓存分块配置](https://github.com/pytorch/pytorch/blob/main/torch/_inductor/config.py)、[ggml 的门控投影融合](https://github.com/ggml-org/ggml/releases)。未链接额外推理库，未移植低精度或 GPU 内核。
+- LWOCR_STREAM_FFN 在 18 个局部及全局编码块按 48 个 token、128 个隐藏通道执行两侧投影。每个线程只保留 gate、value 和回投部分和，最大有效暂存 120 KiB，按原通道顺序累加。批内不跨图共享 Attention。此值不包含模型、QKV、分配器保留容量及其他工作区。
+- LWOCR_STREAM_DET 为大 1×1、适配器展开和 stage 2 残差投影共享一个动态队列实现，每个任务写独立矩形，24 KiB 局部缓冲。相同输入行须逐字节相等才能复用。先完成投影和归一化，再写回并加残差，避免物化部分整图张量。profile 增加 det.residual_projection。
+- 另外试验过 GELU 三次 Hermite 插值及 SwiGLU 的指数变换。两种近似组合在 page-11 第 12 行产生 1.371e-5 REC 分差，恢复原 SwiGLU 后仍为 1.639e-5。虽然文本相同，未达到本轮 1e-5 诊断目标，两种近似均从源码移除。前期候选的 13 项 CTest 通过不能替代逐框比较。新工具 check_rec_rounding.py 只允许指定范围的 REC 置信度差，其余字段必须一致，拒绝输入、检测、文字、顺序、ISA 或配置变化。
+
+| 相对体验包，候选版本 | 20 页累计比 | 收据累计比 | 结论 |
+|---|---:|---:|---|
+| 7450f3d2909e FFN + 两种近似 | 1.036× | 1.043× | 数值超标 |
+| 4f71aa0745b5 再加入 DET | 1.032× | 1.089× | 数值超标 |
+| 612802e37bf6 恢复 SwiGLU | 1.062× | 1.071× | 数值超标 |
+
+部分早期收据测试与其他版本的构建重叠，仅作诊断。最终组合单独运行，使用 run_ab.py 的默认逐项精确比较，不启用 --diagnose-rounding。
+
+### 最终候选 0a119729fe24（原始激活）
+
+| 数据集 | 体验版 → 候选累计秒 | DET 秒 | 累计比 | 逐对中位数 | 加快 | 峰值 WS MiB | 结束私有 MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 20 页两轮 | 63.554 → 62.742 | 34.289 → 33.515 | 1.013× | 1.008× | 32/40 | 399.09 → 398.07 | 181.39 → 183.18 |
+| 24 张收据 | 64.858 → 62.934 | 17.094 → 15.937 | 1.031× | 1.032× | 22/24 | 502.30 → 498.21 | 263.54 → 284.04 |
+
+全部结果逐项一致，收据 1,503 条预测置信度最大差为 0，匹配标注 1316/1430，匹配平均 IoU 0.830222，原文 CER 31.82%，整行 59.16%。20 页的 0.812 秒收益中，DET 减少约 0.774 秒。收据的非 DET 时间从 47.764 降至 46.997 秒，仍占候选总耗时约 75%。跨行线程耗时有重叠，不能直接相加。峰值 WS 降低不代表私有内存减少，需跟踪线程局部缓冲保留和分配器行为。单机结果幅度小，尚不足以推广为默认配置。
+### 复测
+
+保留体验包 DLL 于 build/soft/Release，使用新输出目录，输入生成及锁定方式沿用前文。只对比 full CTC；AR 跑了功能回归，未做独立计时。
+
+```powershell
+cmake -S . -B build/ordered -G "Visual Studio 17 2022" -A x64 -DLWOCR_ENABLE_VULKAN=OFF -DLWOCR_DET_BLOCKED=ON -DLWOCR_FAST_FP32=ON -DLWOCR_FAST_SOFTMAX=ON -DLWOCR_STREAM_FFN=ON -DLWOCR_STREAM_DET=ON
+cmake --build build/ordered --config Release --parallel
+ctest --test-dir build/ordered -C Release --output-on-failure
+$base='build/soft/Release/lw_openocr.dll'
+$candidate='build/ordered/Release/lw_openocr.dll'
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+$receipts=(Get-ChildItem build/sroie/*.ppm).FullName
+$opts='--mode','full','--threads','8','--warmup','0','--iterations','1','--interleave'
+python tools/perf/run_ab.py @opts --base $base --candidate $candidate --rounds 2 --output build/ordered-full $pages
+python tools/perf/run_ab.py @opts --base $base --candidate $candidate --rounds 1 --output build/ordered-real $receipts
+python tools/perf/check_rec_rounding.py build/ordered-real/0-base.json build/ordered-real/0-candidate.json --max-delta 0
+python tools/perf/score_receipts.py build/ordered-real/0-base.json build/ordered-real/0-candidate.json build/sroie
+python tools/perf/test_rec_rounding.py
+```

@@ -22,6 +22,13 @@ static_assert(!lw::select_cpu(LWOCR_ISA_AUTO,{false,false}).packed());
 static_assert(!lw::select_cpu(LWOCR_ISA_SCALAR,{true,true}).packed());
 static_assert(lw::select_cpu(LWOCR_ISA_AUTO,{true,true}).avx2());
 
+static float madd(float acc,float a,float b){
+#ifdef LWOCR_FAST_FP32
+    return std::fma(a,b,acc);
+#else
+    return acc+a*b;
+#endif
+}
 static bool check_avx_blocks(){
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
@@ -33,16 +40,50 @@ static bool check_avx_blocks(){
             for(int i=0;i<n*k;i++)weights[i]=float(i*23%101-50)/13;
             for(int i=0;i<rows*k;i++)x[i]=float(i*13%37-18)/17;
             for(int i=0;i<rows;i++)for(int j=0;j<n;j++)
-                for(int c=0;c<k;c++)expected[i*n+j]+=x[i*k+c]*weights[j/8*8*k+c*8+j%8];
+                for(int c=0;c<k;c++)expected[i*n+j]=madd(expected[i*n+j],x[i*k+c],weights[j/8*8*k+c*8+j%8]);
+#ifdef LWOCR_DET_BLOCKED
+            Vec panels(rows*n,17.f);
+#endif
             int offset=0;
             for(int width:{13,middle,22}){
                 Vec slice(rows*width);
                 for(int i=0;i<rows;i++)
                     std::copy_n(x.data()+i*k+offset,width,slice.data()+i*width);
                 avx_project_slice(slice.data(),weights.data(),out.data(),rows,width,k,offset,n);
+#ifdef LWOCR_DET_BLOCKED
+                // Nonzero column offset first, then the left panel.
+                avx_project_panel(slice.data(),weights.data()+16*k,panels.data()+16,
+                                  rows,width,k,offset,n,32);
+                avx_project_panel(slice.data(),weights.data(),panels.data(),
+                                  rows,width,k,offset,n,16);
+#endif
                 offset+=width;
             }
+#ifdef LWOCR_DET_BLOCKED
+            if(panels!=expected)return false;
+#endif
             if(out!=expected)return false;
+        }
+    }
+    // Check fused normalization, including the last 16-wide output panel.
+    {
+        constexpr int k=37;
+        Vec w(n*k),x(6*k),mean(n),scale(n),bias(n),out(6*n);
+        for(int i=0;i<n*k;i++)w[i]=float(i%17-8)/7;
+        for(int i=0;i<6*k;i++)x[i]=float(i%23-11)/9;
+        for(int j=0;j<n;j++){
+            mean[j]=float(j%7-3)/5;
+            scale[j]=float(j%5-2)/3;
+            bias[j]=float(j%13-6)/11;
+        }
+        for(bool relu:{false,true}){
+            avx_sixteen_bn(x.data(),w.data(),out.data(),k,n,mean.data(),scale.data(),bias.data(),relu);
+            for(int i=0;i<6;i++)for(int j=0;j<n;j++){
+                float sum=0;
+                for(int d=0;d<k;d++)sum=madd(sum,x[i*k+d],w[j/8*8*k+8*d+j%8]);
+                float expected=madd(bias[j],sum-mean[j],scale[j]);
+                if(out[i*n+j]!=(relu?std::max(expected,0.f):expected))return false;
+            }
         }
     }
     constexpr int side=7,pitch=32*side;
@@ -136,7 +177,7 @@ static bool check_attention() {
         for(int i=0;i<n*32;i++)keys[i]=float(i*23%419-209)/73;
         avx_qk8(queries.data(),stride,keys.data(),dots.data(),n);
         for(int r=0;r<8;r++)for(int j=0;j<n;j++){
-            for(int d=0;d<32;d++)ref[r*n+j]+=queries[r*stride+d]*keys[j*32+d];
+            for(int d=0;d<32;d++)ref[r*n+j]=madd(ref[r*n+j],queries[r*stride+d],keys[j*32+d]);
             if(dots[j*8+r]!=ref[r*n+j])return false;
         }
         for(int i=0;i<n*32;i++)values[i]=float(i*17%127-63)/32;
@@ -148,13 +189,32 @@ static bool check_attention() {
             for(int j=0;j<n;j++)sum+=(row[j]=std::exp(row[j]-peak));
             for(int j=0;j<n;j++){
                 row[j]=float(row[j]/sum);
-                for(int d=0;d<32;d++)expected[r*stride+d]+=row[j]*values[32*j+d];
+                for(int d=0;d<32;d++)expected[r*stride+d]=madd(expected[r*stride+d],row[j],values[32*j+d]);
             }
         }
         avx_attention8(dots.data(),values.data(),out.data(),n,stride);
+#ifdef LWOCR_FAST_SOFTMAX
+        // Check each query independently, including zero padding and the
+        // output stride. Only the opt-in exponential polynomial is approximate.
+        for(int r=0;r<8;r++){
+            double sum=0;
+            for(int j=0;j<n;j++){
+                float p=dots[j*8+r],gold=ref[r*n+j];
+                if(!std::isfinite(p) || p<0 || std::abs(p-gold)>4e-7f*gold+2e-44f)return false;
+                sum+=p;
+            }
+            if(std::abs(sum-1.)>1e-7)return false;
+            for(int d=0;d<stride;d++){
+                int i=r*stride+d;
+                if(!std::isfinite(out[i]) || std::abs(out[i]-expected[i])>(d<32?2e-6f:0.f))
+                    return false;
+            }
+        }
+#else
         if(out!=expected)return false;
         for(int r=0;r<8;r++)for(int j=0;j<n;j++)
             if(dots[j*8+r]!=ref[r*n+j])return false;
+#endif
     }
 #endif
     return true;

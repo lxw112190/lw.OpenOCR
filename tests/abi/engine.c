@@ -1,6 +1,7 @@
 #include "lw_openocr.h"
 #include <stddef.h>
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 #define CHECK(x) do { if(!(x)) {fprintf(stderr,"failed line %d: %s\n",__LINE__,lwocr_last_error());return 1;} } while(0)
 int main(int argc,char** argv) {
@@ -76,7 +77,14 @@ int main(int argc,char** argv) {
         CHECK(!lwocr_run(ctx,&img,&other));
         value.struct_size=sizeof(value);
         CHECK(!lwocr_result_get(other,0,&value));
-        CHECK(strcmp(item.text_utf8,value.text_utf8)==0 && item.rec_score==value.rec_score);
+        CHECK(strcmp(item.text_utf8,value.text_utf8)==0);
+#ifdef LWOCR_FAST_FP32
+        if(actual==LWOCR_ISA_AVX2 && selected==LWOCR_ISA_SCALAR){
+            fprintf(stderr,"Fast vs scalar score delta %.9g\n",fabsf(item.rec_score-value.rec_score));
+            CHECK(fabsf(item.rec_score-value.rec_score)<=1e-5f);
+        }else
+#endif
+        {CHECK(item.rec_score==value.rec_score);}
         lwocr_result_free(other);
         lwocr_destroy(ctx);
     }

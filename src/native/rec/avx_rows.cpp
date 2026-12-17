@@ -4,6 +4,13 @@
 #include <cmath>
 #include <algorithm>
 namespace lw::rec {
+static inline __m256 accumulate8(__m256 sum,__m256 x,__m256 y){
+#ifdef LWOCR_FAST_FP32
+    return _mm256_fmadd_ps(x,y,sum);
+#else
+    return _mm256_add_ps(sum,_mm256_mul_ps(x,y));
+#endif
+}
 void avx_depthwise(const float* x,const float* taps,float* out,int size,int side,
                    int c,int k,int stride,int begin,int end){
     int pad=(k-1)/2;
@@ -16,8 +23,8 @@ void avx_depthwise(const float* x,const float* taps,float* out,int size,int side
                 auto input=x+(iy*size+ix)*c+ch;
                 auto w=taps+(dy*k+dx)*c+ch;
                 for(int r=0;r<4;r++)
-                    sums[r]=_mm256_add_ps(sums[r],_mm256_mul_ps(
-                        _mm256_loadu_ps(input+8*r),_mm256_loadu_ps(w+8*r)));
+                    sums[r]=accumulate8(sums[r],
+                        _mm256_loadu_ps(input+8*r),_mm256_loadu_ps(w+8*r));
             }
             for(int r=0;r<4;r++)_mm256_storeu_ps(out+(y*side+j)*c+ch+8*r,sums[r]);
         }
@@ -34,8 +41,8 @@ void avx_local(const float* x,const float* w,const float* b,float* z,int h,int w
                 auto input=x+((y+dy)*width+j+dx)*c+k;
                 auto tap=w+((dy+3)*7+dx+3)*c+k;
                 for(int r=0;r<4;r++)
-                    sums[r]=_mm256_add_ps(sums[r],_mm256_mul_ps(
-                        _mm256_loadu_ps(input+8*r),_mm256_loadu_ps(tap+8*r)));
+                    sums[r]=accumulate8(sums[r],
+                        _mm256_loadu_ps(input+8*r),_mm256_loadu_ps(tap+8*r));
             }
             for(int r=0;r<4;r++)
                 _mm256_storeu_ps(z+(y*width+j)*c+k+8*r,
@@ -127,12 +134,40 @@ void avx_qk8(const float* queries,int stride,const float* keys,float* dots,int n
         for(int d=0;d<32;d++){
             for(int k=0;k<8;k++){
                 auto key=_mm256_broadcast_ss(keys+(j+k)*32+d);
-                scores[k]=_mm256_add_ps(scores[k],_mm256_mul_ps(q[d],key));
+                scores[k]=accumulate8(scores[k],q[d],key);
             }
         }
         for(int k=0;k<8;k++)_mm256_storeu_ps(dots+(j+k)*8,scores[k]);
     }
 }
+
+#ifdef LWOCR_FAST_SOFTMAX
+// Only for shifted logits. Reduce by a split ln(2) and evaluate the
+// degree-eight Taylor series on [-ln(2)/2,ln(2)/2] in eight FP32 lanes.
+static inline __m256 shifted_exp8(__m256 x){
+    if(_mm256_movemask_ps(_mm256_cmp_ps(x,_mm256_set1_ps(-80.f),_CMP_GE_OQ))!=255 ||
+       _mm256_movemask_ps(_mm256_cmp_ps(x,_mm256_setzero_ps(),_CMP_GT_OQ))){
+        float lane[8];
+        _mm256_storeu_ps(lane,x);
+        for(float& v:lane)v=std::exp(v);
+        return _mm256_loadu_ps(lane);
+    }
+    auto k=_mm256_round_ps(_mm256_mul_ps(x,_mm256_set1_ps(1.4426950408889634f)),
+                           _MM_FROUND_TO_NEAREST_INT|_MM_FROUND_NO_EXC);
+    auto r=_mm256_fnmadd_ps(k,_mm256_set1_ps(.693145751953125f),x);
+    r=_mm256_fnmadd_ps(k,_mm256_set1_ps(1.4286068203094172e-6f),r);
+    auto r2=_mm256_mul_ps(r,r);
+    auto r4=_mm256_mul_ps(r2,r2);
+    auto pair=[&](float a,float b){
+        return _mm256_fmadd_ps(r,_mm256_set1_ps(b),_mm256_set1_ps(a));
+    };
+    auto low=_mm256_fmadd_ps(r2,pair(.5f,1.f/6),pair(1.f,1.f));
+    auto high=_mm256_fmadd_ps(r2,pair(1.f/720,1.f/5040),pair(1.f/24,1.f/120));
+    high=_mm256_fmadd_ps(r4,_mm256_set1_ps(1.f/40320),high);
+    auto bits=_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k),_mm256_set1_epi32(127)),23);
+    return _mm256_mul_ps(_mm256_fmadd_ps(r4,high,low),_mm256_castsi256_ps(bits));
+}
+#endif
 
 void avx_attention8(float* dots,const float* values,float* dst,int n,int stride){
     {
@@ -144,6 +179,23 @@ void avx_attention8(float* dots,const float* values,float* dst,int n,int stride)
             _mm256_storeu_ps(dots+j*8,x);
             high=_mm256_max_ps(high,x);
         }
+#ifdef LWOCR_FAST_SOFTMAX
+        auto lo=_mm256_setzero_pd(),hi=_mm256_setzero_pd();
+        for(int j=0;j<n;j++){
+            auto p=dots+j*8;
+            auto y=shifted_exp8(_mm256_sub_ps(_mm256_loadu_ps(p),high));
+            _mm256_storeu_ps(p,y);
+            lo=_mm256_add_pd(lo,_mm256_cvtps_pd(_mm256_castps256_ps128(y)));
+            hi=_mm256_add_pd(hi,_mm256_cvtps_pd(_mm256_extractf128_ps(y,1)));
+        }
+        lo=_mm256_div_pd(_mm256_set1_pd(1.),lo);
+        hi=_mm256_div_pd(_mm256_set1_pd(1.),hi);
+        for(int j=0;j<n;j++){
+            auto p=dots+j*8;
+            _mm_storeu_ps(p,_mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(p)),lo)));
+            _mm_storeu_ps(p+4,_mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(p+4)),hi)));
+        }
+#else
         for(int j=0;j<n;j++){
             auto p=dots+j*8;
             _mm256_storeu_ps(p,_mm256_sub_ps(_mm256_loadu_ps(p),high));
@@ -159,6 +211,7 @@ void avx_attention8(float* dots,const float* values,float* dst,int n,int stride)
             _mm_storeu_ps(p,_mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(p)),lo)));
             _mm_storeu_ps(p+4,_mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(p+4)),hi)));
         }
+#endif
     }
     LW_SCOPE("attention.pv");
     // Reuse the same value vector for four queries, preserving key order.
@@ -169,8 +222,8 @@ void avx_attention8(float* dots,const float* values,float* dst,int n,int stride)
             auto hi=_mm256_loadu_ps(values+i*32+d+8);
             for(int q=0;q<4;q++){
                 auto p=_mm256_broadcast_ss(dots+i*8+r+q);
-                a[q]=_mm256_add_ps(a[q],_mm256_mul_ps(p,lo));
-                b[q]=_mm256_add_ps(b[q],_mm256_mul_ps(p,hi));
+                a[q]=accumulate8(a[q],p,lo);
+                b[q]=accumulate8(b[q],p,hi);
             }
         }
         for(int q=0;q<4;q++){
@@ -210,7 +263,9 @@ void avx_bn(float* x,const float* mean,const float* scale,const float* bias,
             int pixels,int channels,bool relu){
     for(int i=0;i<pixels;i++,x+=channels)for(int j=0;j<channels;j+=8){
         auto z=_mm256_sub_ps(_mm256_loadu_ps(x+j),_mm256_loadu_ps(mean+j));
-        z=_mm256_add_ps(_mm256_mul_ps(z,_mm256_loadu_ps(scale+j)),_mm256_loadu_ps(bias+j));
+        // Match the fused six-row epilogue even when worker partitioning
+        // sends this pixel through a four/eight-row tail.
+        z=accumulate8(_mm256_loadu_ps(bias+j),z,_mm256_loadu_ps(scale+j));
         if(relu)z=_mm256_max_ps(_mm256_setzero_ps(),z);
         _mm256_storeu_ps(x+j,z);
     }
@@ -228,8 +283,8 @@ void avx_head6(const float* const* rows,const float* weights,float* dst){
                 auto left=_mm256_loadu_ps(a),right=_mm256_loadu_ps(b);
                 for(int r=0;r<6;r++){
                     auto x=_mm256_broadcast_ss(p+r*256+i);
-                    lo[r]=_mm256_add_ps(lo[r],_mm256_mul_ps(x,left));
-                    hi[r]=_mm256_add_ps(hi[r],_mm256_mul_ps(x,right));
+                    lo[r]=accumulate8(lo[r],x,left);
+                    hi[r]=accumulate8(hi[r],x,right);
                 }
             }
         }
@@ -253,8 +308,8 @@ static void slice_tile(const float* x,const float* w,float* dst,
         auto left=_mm256_loadu_ps(w),right=_mm256_loadu_ps(w+8*full_k);
         for(int r=0;r<R;r++){
             auto v=_mm256_broadcast_ss(x+r*pitch+i);
-            lo[r]=_mm256_add_ps(lo[r],_mm256_mul_ps(v,left));
-            hi[r]=_mm256_add_ps(hi[r],_mm256_mul_ps(v,right));
+            lo[r]=accumulate8(lo[r],v,left);
+            hi[r]=accumulate8(hi[r],v,right);
         }
     }
     for(int r=0;r<R;r++){
@@ -262,8 +317,9 @@ static void slice_tile(const float* x,const float* w,float* dst,
         _mm256_storeu_ps(dst+r*n+8,hi[r]);
     }
 }
-void avx_project_slice(const float* x,const float* weights,float* dst,
-                       int rows,int channels,int full_k,int offset,int n){
+template<bool Panel>
+static void project(const float* x,const float* weights,float* dst,
+                       int rows,int channels,int full_k,int offset,int n,int columns){
     for(int m=0;m<rows;m+=48){
         const int end=std::min(m+48,rows);
         // Bound the hot pair of Kx8 panels to 8 KiB for wide projections.
@@ -271,19 +327,41 @@ void avx_project_slice(const float* x,const float* weights,float* dst,
         const int step=channels>=512?128:channels;
         for(int k=0;k<channels;k+=step){
             const int count=std::min(step,channels-k);
-            for(int j=0;j<n;j+=16){
+            for(int j=0;j<columns;j+=16){
                 auto w=weights+j*full_k+(offset+k)*8;
                 int i=m;
                 for(;i+6<=end;i+=6)
                     slice_tile<6>(x+i*channels+k,w,dst+i*n+j,count,channels,full_k,n,offset+k==0);
+                if constexpr(Panel){
+                    if(i+4<=end){
+                        slice_tile<4>(x+i*channels+k,w,dst+i*n+j,count,channels,full_k,n,offset+k==0);
+                        i+=4;
+                    }
+                    if(i+2<=end){
+                        slice_tile<2>(x+i*channels+k,w,dst+i*n+j,count,channels,full_k,n,offset+k==0);
+                        i+=2;
+                    }
+                }
                 for(;i<end;i++)
                     slice_tile<1>(x+i*channels+k,w,dst+i*n+j,count,channels,full_k,n,offset+k==0);
             }
         }
     }
 }
+void avx_project_slice(const float* x,const float* weights,float* dst,
+                       int rows,int channels,int full_k,int offset,int n){
+    project<false>(x,weights,dst,rows,channels,full_k,offset,n,n);
+}
+#ifdef LWOCR_DET_BLOCKED
+void avx_project_panel(const float* x,const float* weights,float* dst,
+                       int rows,int channels,int full_k,int offset,int n,int columns){
+    project<true>(x,weights,dst,rows,channels,full_k,offset,n,columns);
+}
+#endif
 // Two existing Kx8 panels share each input broadcast across 16 outputs.
-void avx_sixteen(const float* p,const float* w,float* dst,int k,int n){
+template<bool Normalize>
+static void six(const float* p,const float* w,float* dst,int k,int n,
+                const float* mean,const float* scale,const float* bias,bool relu){
     for(int j=0;j<n;j+=16){
         __m256 lo[6]{},hi[6]{};
         auto a=w+j*k;
@@ -292,8 +370,19 @@ void avx_sixteen(const float* p,const float* w,float* dst,int k,int n){
             auto left=_mm256_loadu_ps(a),right=_mm256_loadu_ps(b);
             for(int r=0;r<6;r++){
                 auto x=_mm256_broadcast_ss(p+r*k+i);
-                lo[r]=_mm256_add_ps(lo[r],_mm256_mul_ps(x,left));
-                hi[r]=_mm256_add_ps(hi[r],_mm256_mul_ps(x,right));
+                lo[r]=accumulate8(lo[r],x,left);
+                hi[r]=accumulate8(hi[r],x,right);
+            }
+        }
+        if constexpr(Normalize){
+            auto apply=[&](__m256 v,int index){
+                v=_mm256_sub_ps(v,_mm256_loadu_ps(mean+index));
+                v=accumulate8(_mm256_loadu_ps(bias+index),v,_mm256_loadu_ps(scale+index));
+                return relu?_mm256_max_ps(_mm256_setzero_ps(),v):v;
+            };
+            for(int r=0;r<6;r++){
+                lo[r]=apply(lo[r],j);
+                hi[r]=apply(hi[r],j+8);
             }
         }
         for(int r=0;r<6;r++){
@@ -301,6 +390,13 @@ void avx_sixteen(const float* p,const float* w,float* dst,int k,int n){
             _mm256_storeu_ps(dst+r*n+j+8,hi[r]);
         }
     }
+}
+void avx_sixteen(const float* p,const float* w,float* dst,int k,int n){
+    six<false>(p,w,dst,k,n,nullptr,nullptr,nullptr,false);
+}
+void avx_sixteen_bn(const float* p,const float* w,float* dst,int k,int n,
+                    const float* mean,const float* scale,const float* bias,bool relu){
+    six<true>(p,w,dst,k,n,mean,scale,bias,relu);
 }
 // Keep the original input accumulation order. Reuse each weight for eight tokens.
 template<int R> static void kernel(const float* p,const float* w,float* dst,int k,int n){
@@ -310,7 +406,7 @@ template<int R> static void kernel(const float* p,const float* w,float* dst,int 
         for(int i=0;i<k;i++,f+=8){
             auto v=_mm256_loadu_ps(f);
             for(int r=0;r<R;r++)
-                sum[r]=_mm256_add_ps(sum[r],_mm256_mul_ps(v,_mm256_broadcast_ss(p+r*k+i)));
+                sum[r]=accumulate8(sum[r],v,_mm256_broadcast_ss(p+r*k+i));
         }
         for(int r=0;r<R;r++)_mm256_storeu_ps(dst+r*n+j,sum[r]);
     }
@@ -323,7 +419,7 @@ void avx_token(const float* x,const float* w,float* dst,int k,int n){
         for(int i=0;i<k;i++){
             auto v=_mm256_broadcast_ss(x+i);
             for(int a=0;a<4;a++)
-                s[a]=_mm256_add_ps(s[a],_mm256_mul_ps(v,_mm256_loadu_ps(w+(j+a*8)*k+i*8)));
+                s[a]=accumulate8(s[a],v,_mm256_loadu_ps(w+(j+a*8)*k+i*8));
         }
         for(int a=0;a<4;a++)_mm256_storeu_ps(dst+j+a*8,s[a]);
     }

@@ -16,10 +16,14 @@ class Recognizer {
     std::unique_ptr<PreparedStem> stem;
     std::unique_ptr<Encoder> encoder;
     bool ar;
+    bool pairs=false;
 public:
     Recognizer(const Path& dir,CpuPolicy cpu,std::shared_ptr<CpuPool> scheduler,
-               bool use_ar=false,bool vulkan=false):
+               bool use_ar=false,bool vulkan=false,[[maybe_unused]] int micro=1):
         pool(std::move(scheduler)),ar(use_ar) {
+#ifdef LWOCR_REC_PAIR
+        pairs=!ar && !vulkan && cpu.avx2() && micro>=2;
+#endif
         Model model(dir,use_ar);
         characters=std::move(model.characters);
         if(vulkan)gpu_weights.emplace(std::move(model.weights));

@@ -53,14 +53,14 @@ std::string clean(Tokens ids,const std::vector<std::string>& chars,float score) 
 }
 }
 
-Result decode(const Vec& logits,const std::vector<std::string>& chars) {
+static Result decode_rows(const float* data,size_t size,const std::vector<std::string>& chars) {
     size_t k=chars.size();
-    if(!k || logits.size()%k) throw std::invalid_argument("invalid CTC dimensions");
+    if(!k || size%k) throw std::invalid_argument("invalid CTC dimensions");
     size_t prev=0;
     Tokens ids;
     double sum=0;
-    for(size_t i=0;i<logits.size();i+=k) {
-        const float* row=logits.data()+i;
+    for(size_t i=0;i<size;i+=k) {
+        const float* row=data+i;
         size_t best=0;
         for(size_t j=0;j<k;++j) {
             if(!std::isfinite(row[j])) throw std::runtime_error("nonfinite logits");
@@ -78,14 +78,48 @@ Result decode(const Vec& logits,const std::vector<std::string>& chars) {
     return {clean(ids,chars,score),score};
 }
 
+Result decode(const Vec& logits,const std::vector<std::string>& chars) {
+    return decode_rows(logits.data(),logits.size(),chars);
+}
+
 std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch,lwocr_timing* timing) const {
     LW_SCOPE("rec");
     std::vector<Result> results(images.size());
-    struct Job {size_t index;int h,w;};
-    std::vector<Job> jobs;
-    for(auto& group:plan(images,batch)) for(auto i:group.indices)
-        jobs.push_back({i,group.h,group.w});
-    if(pool->size()>1)std::stable_sort(jobs.begin(),jobs.end(),[](auto a,auto b){return a.w*a.h>b.w*b.h;});
+    struct Job {size_t index,second;int h,w,count;};
+    const auto groups=plan(images,batch);
+    auto schedule=[&](bool combine){
+        std::vector<Job> jobs;
+        for(const auto& group:groups){
+            for(size_t j=0;j<group.indices.size();){
+                size_t i=group.indices[j++];
+                bool pair=combine && j<group.indices.size();
+                jobs.push_back({i,pair?group.indices[j++]:i,group.h,group.w,pair?2:1});
+            }
+        }
+        if(pool->size()>1)std::stable_sort(jobs.begin(),jobs.end(),[](auto a,auto b){
+            return a.w*a.h*a.count>b.w*b.h*b.count;
+        });
+        return jobs;
+    };
+    auto jobs=schedule(pairs);
+#if defined(LWOCR_REC_PAIR) && !defined(LWOCR_FORCE_PAIR)
+    if(pairs && pool->size()>1 && jobs.size()<images.size()){
+        // Estimate list scheduling in the same order as the atomic work queue.
+        // Linear projections scale with tokens, attention with tokens squared.
+        auto makespan=[&](const std::vector<Job>& queue){
+            std::array<int64_t,8> loads{};
+            for(const auto& job:queue){
+                int64_t tokens=job.h*job.w/16;
+                *std::min_element(loads.begin(),loads.begin()+pool->size())+=
+                    job.count*tokens*(1024+tokens);
+            }
+            return *std::max_element(loads.begin(),loads.end());
+        };
+        auto singles=schedule(false);
+        if(jobs.size()<size_t(pool->size()) || makespan(jobs)>makespan(singles))
+            jobs.swap(singles);
+    }
+#endif
     std::atomic<size_t> next{0};
     auto worker=[&](){
       lwocr_timing local{};
@@ -95,9 +129,14 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         auto group=jobs[index];
         size_t i=group.index;
         LW_SCOPE("line","",int(i),group.h,group.w);
+#ifdef LWOCR_TRACE
+        if(group.count==2){LW_SCOPE("rec.pair","",int(group.second),group.h,group.w);}
+#endif
         using Clock=std::chrono::steady_clock;
         auto t0=Clock::now();
         auto input=[&]{LW_SCOPE("resize");return preprocess(images[i]);}();
+        Vec second;
+        if(group.count==2){LW_SCOPE("resize");second=preprocess(images[group.second]);}
         auto t1=Clock::now();
         Clock::time_point t2;
         Vec logits;
@@ -110,7 +149,12 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
 #endif
         {
             auto x=[&]{LW_SCOPE("stem");return stem->run(input,group.h,group.w);}();
-            logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar);
+            if(group.count==2){
+                LW_SCOPE("stem");
+                auto y=stem->run(second,group.h,group.w);
+                x.insert(x.end(),y.begin(),y.end());
+            }
+            logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar,group.count);
             if(ar){LW_SCOPE("ar");generated=encoder->generate(logits);}
         }
         auto t3=Clock::now();
@@ -140,6 +184,10 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
             }
             float score=ids.empty()?0.f:float(sum/ids.size());
             results[i]={clean(std::move(ids),characters,score),score};
+        }else if(group.count==2){
+            const size_t length=logits.size()/2;
+            results[i]=decode_rows(logits.data(),length,characters);
+            results[group.second]=decode_rows(logits.data()+length,length,characters);
         }else results[i]=decode(logits,characters);
         if(timing) {
             using Ms=std::chrono::duration<double,std::milli>;
