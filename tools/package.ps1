@@ -23,7 +23,7 @@ foreach($binary in 'app/lw.OpenOCR.WinForms.exe','app/lw_openocr.dll','sdk/lw_op
 }
 Copy-Item tools/verify-offline.ps1,LICENSE,README.md,README.zh-CN.md,THIRD_PARTY_NOTICES.md,det-lock.json,model-lock.json,ar-lock.json "$root"
 New-Item -ItemType Directory "$root/docs","$root/assets" | Out-Null
-Copy-Item docs/ABI.md,docs/MODEL_CONTRACT.md "$root/docs"
+Copy-Item docs/ABI.md,docs/MODEL_CONTRACT.md,docs/PERFORMANCE.md "$root/docs"
 Copy-Item assets/winforms.png,assets/sponsor.jpg "$root/assets"
 Copy-Item third_party/nlohmann/LICENSE.MIT "$root/licenses/nlohmann.txt"
 Copy-Item "$root/app/*.dll" "$root/sdk" -Force

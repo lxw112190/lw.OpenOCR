@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(lw_openocr LANGUAGES C CXX)
+project(lw_openocr VERSION 1.1.0 LANGUAGES C CXX)
 if(MSVC AND NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=address")
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()

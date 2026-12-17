@@ -21,7 +21,11 @@ jobs:
       - run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --no-tests=error
       - run: echo "Model parity skipped (ABI smoke only)"
   desktop:
-    name: Windows x64 Studio with models
+    name: Windows x64 Studio with models (${{ matrix.backend }})
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [CPU, Vulkan]
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +45,11 @@ jobs:
           python -m pip install pillow
           if ($LASTEXITCODE) { exit 1 }
           python -c "from PIL import Image; from pathlib import Path; Path('build').mkdir(exist_ok=True); Image.open('tests/fixtures/line.ppm').save('build/line.png')"
-      - run: cmake -S . -B build/win-x64 -A x64
+      - uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+        if: matrix.backend == 'Vulkan'
+        with:
+          version: '1.4.350.0'
+      - run: cmake -S . -B build/win-x64 -A x64 -DLWOCR_ENABLE_VULKAN=${{ matrix.backend == 'Vulkan' && 'ON' || 'OFF' }}
       - run: cmake --build build/win-x64 --config Release --parallel
       - run: ctest --test-dir build/win-x64 -C Release --output-on-failure --no-tests=error
       - run: dotnet build src/dotnet/lw.OpenOCR.sln -c Release
@@ -65,7 +73,7 @@ jobs:
       # Let Actions zip the folder once, without a nested ZIP.
       - uses: actions/upload-artifact@v4
         with:
-          name: lw.OpenOCR-Windows-x64-CPU-with-models
+          name: lw.OpenOCR-Windows-x64-${{ matrix.backend }}-with-models
           path: ${{ env.STUDIO_DIR }}/
           if-no-files-found: error
           compression-level: 1
@@ -81,40 +89,44 @@ jobs:
         run: '[[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - uses: actions/download-artifact@v4
         with:
-          name: lw.OpenOCR-Windows-x64-CPU-with-models
+          pattern: lw.OpenOCR-Windows-x64-*-with-models
           path: studio
-      - name: Verify and archive the tested Windows package
+      - name: Verify both packages
         shell: bash
         run: |
           set -euo pipefail
-          file="lw.OpenOCR-${GITHUB_REF_NAME#v}-Windows-x64-CPU-with-models.zip"
-          (
-            cd studio
-            sed '1s/^\xEF\xBB\xBF//;s/\r$//' SHA256SUMS | sha256sum --strict --check -
-            test -s app/lw.OpenOCR.WinForms.exe
-            for model in det rec_ctc rec_ar; do
-              test -s "app/models/OpenOCRv2/$model/model.safetensors"
-            done
-            zip -qr "../$file" .
-          )
-          sha256sum "$file" > "$file.sha256"
-          echo "PACKAGE=$file" >> "$GITHUB_ENV"
+          for backend in CPU Vulkan; do
+            file="lw.OpenOCR-${GITHUB_REF_NAME#v}-Windows-x64-$backend-with-models.zip"
+            (
+              cd "studio/lw.OpenOCR-Windows-x64-$backend-with-models"
+              sed '1s/^\xEF\xBB\xBF//;s/\r$//' SHA256SUMS | sha256sum --strict --check -
+              test -s app/lw.OpenOCR.WinForms.exe
+              cmp app/lw_openocr.dll sdk/lw_openocr.dll
+              for model in det rec_ctc rec_ar; do
+                test -s "app/models/OpenOCRv2/$model/model.safetensors"
+              done
+              zip -qr "../../$file" .
+            )
+            sha256sum "$file" > "$file.sha256"
+          done
+          if cmp -s studio/*/app/lw_openocr.dll; then
+            echo "::error::CPU and Vulkan DLLs must differ"
+            exit 1
+          fi
       - name: Publish release from the pushed tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cat > notes.md <<'EOF'
-          ## Windows x64 离线体验包
+          ## Windows x64 · .NET Framework 4.8
 
-          下载下方 **CPU-with-models.zip** 并完整解压，双击 `app/lw.OpenOCR.WinForms.exe`。需要 .NET Framework 4.8。内置 OpenOCRv2 的 DET、REC-CTC 和 REC-AR 模型，无需另行下载。
+          推荐下载 **CPU-with-models.zip**。另提供 **Vulkan-with-models.zip** 体验版，需要兼容 Vulkan 1.1 的显卡驱动，请在设备列表中选择显卡。两个包均内置三个模型、C ABI、C# SDK 和 CLI。完整解压后运行 `app/lw.OpenOCR.WinForms.exe`。
 
-          支持整图识别、仅检测和单行识别，可导出 TXT 或 JSON。包含 C ABI、C# SDK 和命令行工具。本包使用 CPU，Vulkan 需从源码启用。
+          相比 v1.0.0，Ryzen 7 7735H 上 8 线程整图 CTC 平均耗时从 2323 ms 降到 1584 ms，峰值工作集从 534 MiB 降到 398 MiB。20 页测试含合成页，283 条结果一致。模型加载从 83 ms 增至 122 ms，建议复用引擎。
 
-          ## Windows quick start
-
-          Extract the **CPU-with-models.zip** archive and run `app/lw.OpenOCR.WinForms.exe` on Windows x64 with .NET Framework 4.8. The detector and both recognizers are included. Drag an image into the preview and click **开始识别**.
+          Extract the CPU package or the optional Vulkan preview and run `app/lw.OpenOCR.WinForms.exe`. Both include all three models. Select a GPU with a Vulkan 1.1 driver for acceleration. Full-page CPU CTC took 32% less time on our 20-page test. Model loading increased by 39 ms.
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "lw.OpenOCR $GITHUB_REF_NAME" --notes-file notes.md \
-            "$PACKAGE" "$PACKAGE.sha256"
+            --title "lw.OpenOCR $GITHUB_REF_NAME — CPU performance and Vulkan preview" --notes-file notes.md \
+            *.zip *.zip.sha256

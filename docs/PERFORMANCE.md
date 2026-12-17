@@ -435,3 +435,15 @@ RTX CTC 第一轮 333.48 → 333.875 ms，第二轮 340.125 → 327.44 ms。单�
 - 严格 FP32 的 20 页整图逐项一致，均值 1982.59 → 1973.35 ms，下降 0.47%，13 页更快。40×112 单行 128.10 → 107.32 ms，下降 16.22%。整图未达到显著加速。未测 Fast FP32 或其他 CPU。下一步按实际文字行尺寸分布复测并分析宽投影。
 
 基线为本轮前本地工作区构建的 build/cpu-sparse/base.dll（含未提交 Vulkan 相关改动，构建时关闭 Vulkan），候选为同目录 Release/lw_openocr.dll。用 python tools/perf/run_ab.py --interleave 做严格输出对比。整图 --mode full --threads 8 --warmup 0 --iterations 1 --rounds 1，输入 build/perf-input/page-*.ppm，结果 build/cpu-final-full。单行 --mode ctc --threads 1 --warmup 2 --iterations 7 --rounds 2，输入 build/cpu-sparse/ratio3.ppm 为 build/line.ppm 左侧宽高比 3:1 裁片，结果 build/cpu-tail-ctc。两轮中位数分别 130.689 → 107.056 和 125.504 → 107.587 ms。整图波动大，单轮不足以确认稳定提速。
+
+## v1.1.0 Windows x64 CPU compared with v1.0.0
+
+Ryzen 7 7735H, Release FP32, CPU AUTO, v1.0.0 source build (DLL SHA-256 prefix 3ca7335331bc) and cba11aa (9c1e17f1e266). Run tools/perf/run_ab.py with --interleave --rounds 2 --warmup 0 --iterations 1. The separate cold call and model loading are excluded. Each round reverses the order. Memory is the mean process peak working set across rounds.
+
+| Mode | Inputs | Mean ms, old → new | Peak MiB, old → new | Load ms, old → new |
+|---|---|---|---|---|
+| ctc, 1 thread | line.ppm | 2832.60 → 138.29 | 195.9 → 194.3 | 68 → 113 |
+| full, 8 threads | 20 page fixtures | 2322.88 → 1584.45 | 534.3 → 398.1 | 83 → 122 |
+| full-ar, 8 threads | page.ppm | 2627.37 → 1909.34 | 588.9 → 412.6 | 132 → 162 |
+
+Full CTC improved in all 40 pairs. The 283 records matched exactly across the 20 pages, including synthetic inputs. This comparison measures output parity, not accuracy against human labels. The single-input results should not be extrapolated to a corpus.

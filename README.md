@@ -6,7 +6,17 @@
 
 ![WinForms Studio showing a product label with 16 detected regions and the recognized text](assets/winforms.png)
 
-The screenshot shows a Vulkan build running CTC. The Windows x64 CPU package runs locally and includes the detector and both recognizers. Studio currently has a Chinese interface.
+Download **CPU-with-models.zip** for general use. To try GPU inference, choose **Vulkan-with-models.zip** and select an adapter in Studio. This preview requires a compatible Vulkan 1.1 driver. Both packages include the detector and both recognizers. The screenshot shows Vulkan with CTC. Studio has a Chinese interface.
+
+## v1.1.0 performance
+
+| Mode · CPU threads | v1.0.0 | v1.1.0 | Speedup | Peak working set (MiB) |
+|---|---:|---:|---:|---:|
+| CTC · 1 | 2832.60 ms | 138.29 ms | 20.48× | 195.9 → 194.3 |
+| DET + CTC · 8 | 2322.88 ms | 1584.45 ms | 1.47× | 534.3 → 398.1 |
+| DET + AR · 8 | 2627.37 ms | 1909.34 ms | 1.38× | 588.9 → 412.6 |
+
+Windows x64, Ryzen 7 7735H, default FP32. Full-page CTC ran faster in all 40 paired runs across 20 pages including synthetic inputs. Text, scores and geometry matched for all 283 records. Single-line CTC and full-page AR each used one sample. Timings exclude model loading, which rose from 83 to 122 ms for full-page CTC. Reuse the engine across images. [Benchmark details](docs/PERFORMANCE.md)
 
 ## Try it on Windows
 
