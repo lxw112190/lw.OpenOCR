@@ -52,6 +52,18 @@ Detector::Detector(const Path& dir,std::shared_ptr<CpuPool> scheduler,CpuPolicy 
         filters.emplace(key,std::move(filter));
     }
     if(!cpu.supported())gpu_weights.emplace(std::move(weights));
+    else{
+        // The two scalar score heads consume identical 3x3 patches.
+        // Pack their weights into adjacent lanes of one output panel.
+        auto& dense=filters.at("bbox_head.out_conv_cls_dense.weight");
+        const auto& sparse=filters.at("bbox_head.out_conv_cls_sparse.weight");
+        if(dense.oc!=1 || sparse.oc!=1 || dense.values.size()!=sparse.values.size())
+            throw std::logic_error("DET score head shape");
+        for(size_t i=0;i<dense.values.size();i+=8)dense.values[i+1]=sparse.values[i];
+        dense.oc=2;
+        params.at("bbox_head.out_conv_cls_dense.bias").push_back(
+            params.at("bbox_head.out_conv_cls_sparse.bias").at(0));
+    }
     for(auto& [key,var]:params){
         const std::string suffix=".running_var";
         if(key.size()<=suffix.size() || key.compare(key.size()-suffix.size(),suffix.size(),suffix))continue;
@@ -730,6 +742,43 @@ struct Net {
         });
         return out;
     }
+    // Only the top candidates need polygon coefficients. Preserve the
+    // original tap/channel reduction order, including zero border taps.
+    template<class Candidates>
+    V regress(const T& feature,Candidates& candidates)const{
+        LW_SCOPE("det.sparse_regression");
+        enum : int { channels=32,k=9*channels };
+        const auto& weights=det.filters.at("bbox_head.out_conv_reg_sparse.weight");
+        const auto& bias=get("bbox_head.out_conv_reg_sparse.bias");
+        if(feature.c!=channels || weights.ic!=channels || weights.oc!=14 || weights.k!=3)
+            throw std::logic_error("DET regression shape");
+        const int count=int(candidates.size());
+        V result(size_t((count+3)/4)*4*16);
+        if(!count)return result;
+        ranges((count+3)/4,[&](int begin,int end){
+            alignas(32) float patch[4*k]{};
+            for(int block=begin;block<end;block++){
+                int first=block*4,rows=std::min(4,count-first);
+                for(int r=0;r<rows;r++){
+                    int i=candidates[first+r].pixel;
+                    for(int t=0;t<9;t++){
+                        int y=i/feature.n+t/3-1,x=i%feature.n+t%3-1;
+                        auto dst=patch+r*k+t*channels;
+                        if(unsigned(y)>=unsigned(feature.n)||unsigned(x)>=unsigned(feature.n))
+                            std::fill_n(dst,channels,0.f);
+                        else std::copy_n(feature.at(y,x),channels,dst);
+                    }
+                }
+                auto out=result.data()+first*16;
+                rec::dot4(cpu,patch,weights.values.data(),out,k,16);
+                for(int r=0;r<rows;r++){
+                    for(int j=0;j<14;j++)out[r*16+j]+=bias[j];
+                    candidates[first+r].coefficients=out+r*16;
+                }
+            }
+        });
+        return result;
+    }
     T forward(T x)const{
         {
             LW_SCOPE("det.backbone");
@@ -762,41 +811,47 @@ std::vector<Region> Detector::detect(const rec::Crop& img)const{
     double scale=1600./std::max(img.h,img.w);
     int h=std::max(1,int(std::nearbyint(scale*img.h))),w=std::max(1,int(std::nearbyint(scale*img.w)));
     Net net{*this,cpu};
-    T a(0,0),b(0,0),coeff(0,0);
+    T feature(0,0);
+    struct Candidate {float score; int pixel; const float* coefficients;};
+    std::vector<Candidate> candidates;
 #ifdef LWOCR_ENABLE_VULKAN
+    gpu::V records;
     if(graph){
-        auto maps=graph->detect(prepare(img,h,w).a.values);
-        a.a.values=std::move(maps[0]);
-        b.a.values=std::move(maps[1]);
-        coeff.a.values=std::move(maps[2]);
+        records=graph->detect(prepare(img,h,w).a.values,h,w);
+        for(size_t j=1;j<records.size();j+=17){
+            float score=sigmoid(records[j+1])*sigmoid(records[j+2]);
+            if(score>.2f)candidates.push_back({score,int(records[j]),records.data()+j+3});
+        }
     }else
 #endif
     {
-        auto t=net.forward(prepare(img,h,w));
-        a=net.bias(t,"bbox_head.out_conv_cls_dense");
-        b=net.bias(t,"bbox_head.out_conv_cls_sparse");
-        coeff=net.bias(t,"bbox_head.out_conv_reg_sparse");
+        feature=net.forward(prepare(img,h,w));
+        auto scores=net.bias(feature,"bbox_head.out_conv_cls_dense");
+        for(int y=0;y*4<h;y++)for(int x=0;x*4<w;x++){
+            int i=y*400+x;
+            float score=sigmoid(scores.a[2*i])*sigmoid(scores.a[2*i+1]);
+            if(score>.2f)candidates.push_back({score,i,nullptr});
+        }
     }
-    LW_SCOPE("det.geometry");
-    std::vector<std::pair<float,int>> candidates;
-    for(int y=0;y*4<h;y++)for(int x=0;x*4<w;x++){
-        int i=y*400+x;
-        float score=sigmoid(a.a[i])*sigmoid(b.a[i]);
-        if(score>.2f)candidates.emplace_back(score,i);
-    }
-    std::stable_sort(candidates.begin(),candidates.end(),[](auto u,auto v){return u.first>v.first;});
+    // Atomic GPU append order is arbitrary. Preserve raster order for equal scores.
+    std::sort(candidates.begin(),candidates.end(),[](auto u,auto v){
+        return u.score==v.score?u.pixel<v.pixel:u.score>v.score;
+    });
     if(candidates.size()>2000)candidates.resize(2000);
+    V regression;
+    if(feature.n)regression=net.regress(feature,candidates);
+    LW_SCOPE("det.geometry");
     std::vector<Box> kept;
     std::vector<Region> result;
-    for(auto [score,i]:candidates){
+    for(auto [score,i,weights]:candidates){
         Box box;
         auto& z=box.region;
         z.score=score;
         for(int j=0;j<14;j++){
             float x=0,y=0;
             for(int k=0;k<14;k++){
-                x+=coeff.a[i*14+k]*basis[k*28+2*j];
-                y+=coeff.a[i*14+k]*basis[k*28+2*j+1];
+                x+=weights[k]*basis[k*28+2*j];
+                y+=weights[k]*basis[k*28+2*j+1];
             }
             if(!std::isfinite(x)||!std::isfinite(y))throw std::runtime_error("invalid polygon");
             x=(x+i%400)*4;y=(y+i/400)*4;

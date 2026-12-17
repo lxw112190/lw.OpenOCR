@@ -49,6 +49,35 @@ def mixed_lines(ctx):
     finally:
         free(output)
 
+def paired_lines(ctx,w,h,data):
+    # Different content, same shape. Check both orders and an odd tail.
+    batch=bind("recognize_batch",p,p,u,p)
+    def read(inputs):
+        out=p()
+        images=[Image(c.sizeof(Image),w,h,3*w,2,x,len(x)) for x in inputs]
+        check(batch(ctx,(Image*len(images))(*images),len(images),c.byref(out)))
+        try:
+            if count(out)!=len(images):
+                raise ValueError("paired result count")
+            rows=[]
+            for j in range(len(images)):
+                item=Item(c.sizeof(Item))
+                check(get(out,j,c.byref(item)))
+                if item.index!=j:
+                    raise ValueError("paired result order")
+                rows.append((item.text,item.score))
+            return rows
+        finally:
+            free(out)
+    blank=bytes([255])*len(data)
+    a,b=read([data])[0],read([blank])[0]
+    if a[0]==b[0]:
+        raise ValueError("pair fixtures must have distinct text")
+    for inputs,expected in (([data,blank,data],[a,b,a]),([blank,data],[b,a])):
+        for actual,ref in zip(read(inputs),expected,strict=True):
+            if actual[0]!=ref[0] or not abs(actual[1]-ref[1])<=1e-5:
+                raise ValueError(("cross-line interference",actual,ref))
+
 def run(mode,index):
     cfg=Config()
     check(init(c.byref(cfg),c.sizeof(cfg)))
@@ -77,6 +106,7 @@ def run(mode,index):
             raise ValueError("invalid fixture")
         if mode==1 and not args.cpu:
             mixed_lines(ctx)
+            paired_lines(ctx,w,h,data)
         before=Device()
         submissions=b()
         check(info(ctx,c.byref(before),c.byref(submissions)))

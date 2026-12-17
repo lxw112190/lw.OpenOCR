@@ -9,7 +9,8 @@ public:
     Graph(int device,uint64_t workspace,const Weights* det,const Weights* rec);
     ~Graph();
     const Device& device() const;
-    std::array<V,3> detect(const V& input);
-    V recognize(const V& chw,U height,U width,rec::Encoder::Generation* ar);
+    V detect(const V& input,U h,U w);
+    bool canPair(U h,U w) const;
+    V recognize(const V& chw,U height,U width,rec::Encoder::Generation* ar,const V* second);
 };
 }

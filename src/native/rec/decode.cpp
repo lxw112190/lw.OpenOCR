@@ -93,6 +93,9 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
             for(size_t j=0;j<group.indices.size();){
                 size_t i=group.indices[j++];
                 bool pair=combine && j<group.indices.size();
+#ifdef LWOCR_ENABLE_VULKAN
+                if(pair && graph)pair=graph->canPair(group.h,group.w);
+#endif
                 jobs.push_back({i,pair?group.indices[j++]:i,group.h,group.w,pair?2:1});
             }
         }
@@ -143,7 +146,8 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         Encoder::Generation generated;
 #ifdef LWOCR_ENABLE_VULKAN
         if(graph){
-            logits=graph->recognize(input,group.h,group.w,ar?&generated:nullptr);
+            logits=graph->recognize(input,group.h,group.w,ar?&generated:nullptr,
+                                    group.count==2?&second:nullptr);
             t2=Clock::now(); // GPU timing covers encoder and head together.
         }else
 #endif
@@ -171,19 +175,22 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
             results[i]={clean(std::move(generated.ids),characters,score),score};
         }else if(graph){
             // GPU returns one (class, probability) per timestep. Blank separates repeats.
-            Tokens ids;
-            size_t prev=0;
-            double sum=0;
-            for(size_t j=0;j<logits.size();j+=2){
-                size_t id=size_t(logits[j]);
-                if(id && id!=prev){
-                    ids.push_back(id);
-                    sum+=logits[j+1];
+            const size_t length=logits.size()/group.count;
+            for(int line=0;line<group.count;++line){
+                Tokens ids;
+                size_t prev=0;
+                double sum=0;
+                for(size_t j=line*length;j<(line+1)*length;j+=2){
+                    size_t id=size_t(logits[j]);
+                    if(id && id!=prev){
+                        ids.push_back(id);
+                        sum+=logits[j+1];
+                    }
+                    prev=id;
                 }
-                prev=id;
+                float score=ids.empty()?0.f:float(sum/ids.size());
+                results[line?group.second:i]={clean(std::move(ids),characters,score),score};
             }
-            float score=ids.empty()?0.f:float(sum/ids.size());
-            results[i]={clean(std::move(ids),characters,score),score};
         }else if(group.count==2){
             const size_t length=logits.size()/2;
             results[i]=decode_rows(logits.data(),length,characters);

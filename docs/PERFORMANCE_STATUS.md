@@ -132,3 +132,22 @@ ctest --test-dir build/perf-cpu -C Release --output-on-failure
 - 在上一轮融合基础上新增 Narrow，16～32 输出通道的对齐投影采用 32×32，其他宽投影保持 64×64。共享 projection.glsl，检测头两次 ReLU 在写回时执行。
 - cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --repeat 2 --index 1 和 --index 0 均通过五模式。git diff --check 通过。
 - 同机交替对照相对上一轮整图延迟降低 1.6%～3.9%。未保留核显回退的插值融合或收益不稳定的 RGB 首层。未测多页、显存及其他驱动。下一步用 Vulkan timestamp 区分检测计算、传输和等待。
+
+## 2026-12-17 | Vulkan 检测候选压缩与输入提交合并
+
+- 输入通过同一命令缓冲区复制并计算，去掉每张图及每行 REC 输入的一次独立队列提交与 Fence 等待。模型加载不变。
+- Compact 按有效内容区域过滤，任一 logit 小于 -1.39 时 sigmoid 必低于 0.2。保留原始 FP32 值，由 CPU 计算分数、按分数降序和像素索引升序排序、取前 2000、重建多边形并执行 NMS。正常回读 278532 字节，原为 10240000 字节。超过 4096 条时另行回读全图，不截断。
+- cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。临时将容量设为 1，RTX 4060 上 --index 1 --modes 23 --repeat 1 通过，已恢复 4096 并重编。首次 CPU 检测为 0 行，修正 Arena 存储访问后 python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --cpu --modes 235 --repeat 1 通过。
+- 同一脚本 --index 1 和 --index 0 各 --repeat 2 五模式通过，git diff --check 通过。相对 a66e316，独显整图 CTC / AR 耗时下降 17.0% / 13.3%，核显 9.9% / 1.9%。未测大语料、显存或纯 CPU 构建，下一步测试跨行批处理与分阶段 GPU 时间。
+
+## 2026-12-17 | Vulkan 双行 CTC
+
+- micro_batch >= 2 时组合同尺寸 CTC 行。矩阵投影共用一次调度，空间卷积、RoPE、池化和 CTC 去重独立。Tile 按 (line, head) 隔离 QKV、分数及输出，按行数缩小查询块以保持分数临时区上限。奇数尾行、工作区不足或 micro_batch=1 走单行，AR 保持逐行。
+- cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --repeat 2 分别指定 --index 1 和 --index 0，五模式通过。新增文字与白图正反序、奇数尾行对单行文本和置信度检查。git diff --check 通过。
+- 500×500 样例 16 行，--modes 3 --repeat 5，build/vkbench/prepair.dll 为本地上一轮候选（含检测压缩），按基线、候选、候选、基线独立启动，去掉首次后取中位数再平均。日志 build/vkbench/pair-*.log。每图调度 3378 → 2866。尚未评估多页或显存峰值。下一步检验密集文本及长行收益。
+
+## 2026-12-17 | CPU 稀疏轮廓回归与 AVX2 Attention 尾块
+
+- 两个单通道分类卷积共用打包面板。按原阈值和排名取最多 2000 个候选后再计算 14 个轮廓系数。AVX2 QK 支持剩余键，最后一个查询块向前滑动，Softmax 不补零。新增 9、15、140 键测试。通用查询转置无稳定收益，已撤掉。
+- cmake -S . -B build/cpu-sparse -G "Visual Studio 17 2022" -A x64，cmake --build build/cpu-sparse --config Release --parallel，ctest --test-dir build/cpu-sparse -C Release --output-on-failure 最终通过 13/13。初次编译 lambda 常量维度错误已修复。重建 build/vkbench 并用 tests/parity/vulkan.py --index 1 --modes 3 --repeat 1 验证 16 行。
+- 严格 FP32 的 20 页整图逐项一致，均值 1982.59 → 1973.35 ms，下降 0.47%，13 页更快。40×112 单行 128.10 → 107.32 ms，下降 16.22%。整图未达到显著加速。未测 Fast FP32 或其他 CPU。下一步按实际文字行尺寸分布复测并分析宽投影。

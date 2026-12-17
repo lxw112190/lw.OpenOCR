@@ -24,6 +24,7 @@ public:
 #ifdef LWOCR_REC_PAIR
         pairs=!ar && !vulkan && cpu.avx2() && micro>=2;
 #endif
+        if(vulkan)pairs=!ar && micro>=2;
         Model model(dir,use_ar);
         characters=std::move(model.characters);
         if(vulkan)gpu_weights.emplace(std::move(model.weights));

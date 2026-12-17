@@ -338,7 +338,7 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
         const float* qbase=qkv.data()+start*3*c;
         float* output=z.data()+start*c;
 #if defined(_M_X64) || defined(__x86_64__)
-        if(cpu.avx2() && n%8==0){
+        if(cpu.avx2() && n>=8){
             auto heads=[&](int lane,int lanes){
                 // Pack a single head, then reuse it across all query blocks.
                 thread_local Vec scratch;
@@ -352,7 +352,11 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
                         std::copy_n(k,32,keys+j*32);
                         std::copy_n(k+c,32,values+j*32);
                     }
-                    for(int i=0;i<n;i+=8){
+                    // The 40x112 ladder step has 140 final tokens. Slide
+                    // the last query block back inside this image, repeating
+                    // at most seven queries without padding the softmax keys.
+                    for(int first=0;first<n;first+=8){
+                        int i=std::min(first,n-8);
                         {
                             LW_SCOPE("attention.qk");
                             avx_qk8(qbase+i*3*c+head,3*c,keys,dots,n);

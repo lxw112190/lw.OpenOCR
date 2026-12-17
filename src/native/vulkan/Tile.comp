@@ -7,11 +7,12 @@ layout(local_size_x=8,local_size_y=8) in;
 shared vec4 left[32][9],right[32][9];
 void main(){
     uint n=p[3],c=p[4]/4,rows=p[5],groups=(rows+31)/32;
-    uint head=gl_WorkGroupID.y/groups,first=gl_WorkGroupID.y%groups*32;
+    uint plane=gl_WorkGroupID.y/groups,first=gl_WorkGroupID.y%groups*32;
+    uint heads=c/8,head=plane%heads,line=plane/heads;
     uint col=gl_WorkGroupID.x*32,start=p[6]+first;
     uint x=gl_LocalInvocationID.x,y=gl_LocalInvocationID.y;
-    uint buf=p[1]/4+(head*rows+first)*(n/4);
-    uint q=p[0]/4+head*8;
+    uint buf=p[1]/4+(plane*rows+first)*(n/4);
+    uint q=p[0]/4+line*n*3*c+head*8;
     vec4 sums[4];
     for(uint j=0;j<4;j++)sums[j]=vec4(0);
     if(p[7]==0){
@@ -55,7 +56,7 @@ void main(){
         }
         for(uint j=0;j<4;j++){
             uint r=y+8*j;
-            if(first+r<rows)a[p[2]/4+(start+r)*c+head*8+x]=sums[j];
+            if(first+r<rows)a[p[2]/4+(line*n+start+r)*c+head*8+x]=sums[j];
         }
     }
 }

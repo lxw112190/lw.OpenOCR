@@ -169,7 +169,7 @@ static int exhaustive_exp(){
 static bool check_attention() {
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
-    for(int n:{8,24,120,128,544,640}){
+    for(int n:{8,9,15,24,120,128,140,544,640}){
         constexpr int stride=64;
         Vec dots(8*n),values(n*32),expected(8*stride,0.f),out=expected;
         Vec queries(8*stride),keys(n*32),ref(8*n);

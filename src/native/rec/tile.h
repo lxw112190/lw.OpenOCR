@@ -9,7 +9,7 @@ void avx_depthwise(const float*,const float*,float*,int,int,int,int,int,int,int)
 void avx_local(const float*,const float*,const float*,float*,int,int,int);
 void avx_exp(float*,int,float);
 void avx_swiglu(float*,const float*,int);
-// n is a multiple of eight. Shared scratch layout is [n,8].
+// Eight queries, n real keys. Shared scratch layout is [n,8].
 void avx_qk8(const float*,int,const float*,float*,int);
 void avx_attention8(float*,const float*,float*,int,int);
 void avx_pool2_row(float* row,const float* below,int width);

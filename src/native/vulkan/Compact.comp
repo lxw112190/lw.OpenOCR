@@ -1,0 +1,22 @@
+#version 450
+// Count followed by records of (pixel index, 2 logits, 14 coefficients).
+layout(binding=0,std430) buffer Heap {uint a[];};
+layout(push_constant) uniform Params {uint p[32];};
+layout(local_size_x=128) in;
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(p[2]==0){
+        if(i==0)a[p[1]]=0;
+        return;
+    }
+    if(i>=p[2] || i%400>=p[3])return;
+    uint src=p[0]+16*i;
+    // Each sigmoid must exceed 0.2. Keep a margin around logit(0.2)
+    // and leave the actual joint score and threshold to the CPU.
+    if(uintBitsToFloat(a[src]) < -1.39 || uintBitsToFloat(a[src+1]) < -1.39)return;
+    uint slot=atomicAdd(a[p[1]],1);
+    if(slot>=p[4])return;
+    uint dst=p[1]+1+17*slot;
+    a[dst]=floatBitsToUint(float(i));
+    for(uint j=0;j<16;j++)a[dst+1+j]=a[src+j];
+}

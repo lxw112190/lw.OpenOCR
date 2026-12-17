@@ -398,3 +398,40 @@ python tools/perf/test_rec_rounding.py
 | AMD Radeon(TM) Graphics | AR | 1416.96 | 1380.70 | 2.6% |
 
 RTX CTC 第一轮 333.48 → 333.875 ms，第二轮 340.125 → 327.44 ms。单图两轮不足以确认稳定收益。每次 CTC / AR 调度分别为 3376 / 9952。
+
+## 2026-12-17 | Vulkan 检测候选压缩与输入提交合并
+
+- 输入通过同一命令缓冲区复制并计算，去掉每张图及每行 REC 输入的一次独立队列提交与 Fence 等待。模型加载不变。
+- Compact 按有效内容区域过滤，任一 logit 小于 -1.39 时 sigmoid 必低于 0.2。保留原始 FP32 值，由 CPU 计算分数、按分数降序和像素索引升序排序、取前 2000、重建多边形并执行 NMS。正常回读 278532 字节，原为 10240000 字节。超过 4096 条时另行回读全图，不截断。
+- cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。临时将容量设为 1，RTX 4060 上 --index 1 --modes 23 --repeat 1 通过，已恢复 4096 并重编。首次 CPU 检测为 0 行，修正 Arena 存储访问后 python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --cpu --modes 235 --repeat 1 通过。
+- 同一脚本 --index 1 和 --index 0 各 --repeat 2 五模式通过，git diff --check 通过。相对 a66e316，独显整图 CTC / AR 耗时下降 17.0% / 13.3%，核显 9.9% / 1.9%。未测大语料、显存或纯 CPU 构建，下一步测试跨行批处理与分阶段 GPU 时间。
+
+500×500 样例、16 行，tests/parity/vulkan.py --modes 35 --repeat 5，基线 build/vkbench/a66e316.dll，候选 build/vkbench/Release/lw_openocr.dll。按基线、候选、候选、基线顺序独立运行。丢弃每模式首轮后取中位数，再平均两轮。日志 build/vkbench/compact-*.log。
+
+| GPU | 模式 | 基线 ms | 候选 ms | 候选两轮 ms |
+|---|---|---:|---:|---|
+| RTX 4060 Laptop | CTC | 330.35 | 274.15 | 273.05 / 275.26 |
+| RTX 4060 Laptop | AR | 434.27 | 376.62 | 375.98 / 377.26 |
+| AMD Radeon(TM) Graphics | CTC | 1075.84 | 969.30 | 1026.36 / 912.25 |
+| AMD Radeon(TM) Graphics | AR | 1406.38 | 1379.23 | 1398.27 / 1360.20 |
+
+核显波动较大。数据反映组合改动，不单独归因于回传或同步。
+
+## 2026-12-17 | Vulkan 双行 CTC
+
+- micro_batch >= 2 时组合同尺寸 CTC 行。矩阵投影共用一次调度，空间卷积、RoPE、池化和 CTC 去重独立。Tile 按 (line, head) 隔离 QKV、分数及输出，按行数缩小查询块以保持分数临时区上限。奇数尾行、工作区不足或 micro_batch=1 走单行，AR 保持逐行。
+- cmake --build build/vkbench --config Release --parallel --target lw_openocr 成功。python tests/parity/vulkan.py --dll build/vkbench/Release/lw_openocr.dll --repeat 2 分别指定 --index 1 和 --index 0，五模式通过。新增文字与白图正反序、奇数尾行对单行文本和置信度检查。git diff --check 通过。
+- 500×500 样例 16 行，--modes 3 --repeat 5，build/vkbench/prepair.dll 为本地上一轮候选（含检测压缩），按基线、候选、候选、基线独立启动，去掉首次后取中位数再平均。日志 build/vkbench/pair-*.log。每图调度 3378 → 2866。尚未评估多页或显存峰值。下一步检验密集文本及长行收益。
+
+| GPU | 基线两轮 ms | 合批两轮 ms | 平均基线 ms | 平均合批 ms | 耗时降低 |
+|---|---|---|---:|---:|---:|
+| RTX 4060 Laptop | 276.405 / 274.815 | 264.610 / 266.045 | 275.61 | 265.33 | 3.7% |
+| AMD Radeon(TM) Graphics | 913.400 / 920.360 | 895.985 / 907.460 | 916.88 | 901.72 | 1.7% |
+
+## 2026-12-17 | CPU 稀疏轮廓回归与 AVX2 Attention 尾块
+
+- 两个单通道分类卷积共用打包面板。按原阈值和排名取最多 2000 个候选后再计算 14 个轮廓系数。AVX2 QK 支持剩余键，最后一个查询块向前滑动，Softmax 不补零。新增 9、15、140 键测试。通用查询转置无稳定收益，已撤掉。
+- cmake -S . -B build/cpu-sparse -G "Visual Studio 17 2022" -A x64，cmake --build build/cpu-sparse --config Release --parallel，ctest --test-dir build/cpu-sparse -C Release --output-on-failure 最终通过 13/13。初次编译 lambda 常量维度错误已修复。重建 build/vkbench 并用 tests/parity/vulkan.py --index 1 --modes 3 --repeat 1 验证 16 行。
+- 严格 FP32 的 20 页整图逐项一致，均值 1982.59 → 1973.35 ms，下降 0.47%，13 页更快。40×112 单行 128.10 → 107.32 ms，下降 16.22%。整图未达到显著加速。未测 Fast FP32 或其他 CPU。下一步按实际文字行尺寸分布复测并分析宽投影。
+
+基线为本轮前本地工作区构建的 build/cpu-sparse/base.dll（含未提交 Vulkan 相关改动，构建时关闭 Vulkan），候选为同目录 Release/lw_openocr.dll。用 python tools/perf/run_ab.py --interleave 做严格输出对比。整图 --mode full --threads 8 --warmup 0 --iterations 1 --rounds 1，输入 build/perf-input/page-*.ppm，结果 build/cpu-final-full。单行 --mode ctc --threads 1 --warmup 2 --iterations 7 --rounds 2，输入 build/cpu-sparse/ratio3.ppm 为 build/line.ppm 左侧宽高比 3:1 裁片，结果 build/cpu-tail-ctc。两轮中位数分别 130.689 → 107.056 和 125.504 → 107.587 ms。整图波动大，单轮不足以确认稳定提速。

@@ -129,7 +129,8 @@ void avx_qk8(const float* queries,int stride,const float* keys,float* dots,int n
         q[d]=_mm256_set_ps(p[7*stride],p[6*stride],p[5*stride],p[4*stride],
                            p[3*stride],p[2*stride],p[stride],p[0]);
     }
-    for(int j=0;j<n;j+=8){
+    int j=0;
+    for(;j+8<=n;j+=8){
         __m256 scores[8]{};
         for(int d=0;d<32;d++){
             for(int k=0;k<8;k++){
@@ -138,6 +139,11 @@ void avx_qk8(const float* queries,int stride,const float* keys,float* dots,int n
             }
         }
         for(int k=0;k<8;k++)_mm256_storeu_ps(dots+(j+k)*8,scores[k]);
+    }
+    for(;j<n;j++){
+        auto sum=_mm256_setzero_ps();
+        for(int d=0;d<32;d++)sum=accumulate8(sum,q[d],_mm256_broadcast_ss(keys+j*32+d));
+        _mm256_storeu_ps(dots+j*8,sum);
     }
 }
 
