@@ -45,10 +45,22 @@ jobs:
           python -m pip install pillow
           if ($LASTEXITCODE) { exit 1 }
           python -c "from PIL import Image; from pathlib import Path; Path('build').mkdir(exist_ok=True); Image.open('tests/fixtures/line.ppm').save('build/line.png')"
-      - uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+      - name: Install and verify the x64 Vulkan SDK
         if: matrix.backend == 'Vulkan'
-        with:
-          version: '1.4.350.0'
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'VulkanSDK'
+          $exe = Join-Path $env:RUNNER_TEMP 'vulkan_sdk.exe'
+          curl.exe -fsSL --retry 3 -o $exe 'https://sdk.lunarg.com/sdk/download/1.4.350.0/windows/vulkan_sdk.exe?Human=true'
+          if ($LASTEXITCODE) { exit 1 }
+          if ((Get-AuthenticodeSignature $exe).Status -ne 'Valid') { throw 'Invalid Vulkan SDK installer signature' }
+          $install = Start-Process -FilePath $exe -ArgumentList '--root',$sdk,'--accept-licenses','--default-answer','--confirm-command','install','copy_only=1' -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode) { throw "SDK installer failed ($($install.ExitCode))" }
+          foreach ($file in 'Include/vulkan/vulkan.h','Lib/vulkan-1.lib','Bin/glslc.exe','Bin/spirv-val.exe') {
+            if (!(Test-Path "$sdk/$file" -PathType Leaf)) { throw "Missing Vulkan SDK file $file" }
+          }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk/Bin" >> $env:GITHUB_PATH
       - run: cmake -S . -B build/win-x64 -A x64 -DLWOCR_ENABLE_VULKAN=${{ matrix.backend == 'Vulkan' && 'ON' || 'OFF' }}
       - run: cmake --build build/win-x64 --config Release --parallel
       - run: ctest --test-dir build/win-x64 -C Release --output-on-failure --no-tests=error
