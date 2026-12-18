@@ -36,6 +36,14 @@ Detector::Detector(const Path& dir,std::shared_ptr<CpuPool> scheduler,CpuPolicy 
         int oc=int(v.shape[0]),ic=int(v.shape[1]),k=int(v.shape[2]);
         if(v.shape[2]!=v.shape[3])throw std::runtime_error("non-square DET kernel");
         Filter filter{oc,ic,k,{}};
+        // Only the measured ReLU-heavy DET blocks justify compacting K.
+        // A nonfinite weight must still participate even for zero inputs.
+        const bool aggregate=key.find(".aggregation.0.conv.")!=std::string::npos;
+        const bool project=k==1 && (aggregate || ic==512 || (ic==1024 && oc==192));
+        const bool window=k==3 && ic==96 && oc==96;
+        filter.sparse=cpu.avx2() && ic%8==0 && oc%16==0 &&
+            ((project && oc>=192) || window) &&
+            std::all_of(a.begin(),a.end(),[](float v){return std::isfinite(v);});
         if(ic==1){
             if(cpu.avx2() && oc%32==0){
                 filter.values.resize(a.size());
@@ -336,7 +344,9 @@ struct Net {
         if(direct && wide && n==oc && n%16==0 && ic*n>=131072){
             auto dst=out.a.data()+begin*tile*n;
             int count=(end-begin)*tile;
-            rec::avx_project_slice(x.a.data()+begin*tile*ic,pack.data(),dst,count,ic,ic,0,n);
+            auto project=filter.sparse
+                ?rec::avx_det_project:rec::avx_project_slice;
+            project(x.a.data()+begin*tile*ic,pack.data(),dst,count,ic,ic,0,n);
             if(norm)rec::avx_bn(dst,norm->mean,norm->scale,norm->bias,count,oc,norm->relu);
             return;
         }
@@ -427,7 +437,8 @@ struct Net {
                 continue;
             }
 #endif
-            if(rows==6)rec::avx_sixteen(input,pack.data(),output,m,n);
+            if(rows==6 && k==3 && filter.sparse)rec::avx_det_project(input,pack.data(),output,6,m,m,0,n);
+            else if(rows==6)rec::avx_sixteen(input,pack.data(),output,m,n);
             else if(rows==8)rec::avx_rows(input,pack.data(),output,m,n,8);
             else
 #endif
@@ -585,7 +596,11 @@ struct Net {
             }else
 #endif
             ranges(input.n*input.n,[&](int begin,int end){
-                rec::avx_project_slice(input.a.data()+begin*input.c,filter.values.data(),
+                // The initial downsampled slice has no ReLU. Later
+                // residual blocks start with the activated stage output.
+                auto project=filter.sparse && input.c%8==0 && (offset || input.c==1024)
+                    ?rec::avx_det_project:rec::avx_project_slice;
+                project(input.a.data()+begin*input.c,filter.values.data(),
                     out.a.data()+begin*out.c,end-begin,input.c,filter.ic,offset,out.c);
             });
             offset+=input.c;
@@ -687,7 +702,7 @@ struct Net {
         return x;
     }
     // Fixed by det_schema: 100x100x256 -> bilinear 4x -> 3x3, 32 outputs.
-    T stream_head(const T& x)const{
+    T stream_head(const T& x,int h,int w)const{
         constexpr int side=400,channels=256,oc=32,k=9*channels;
         constexpr int pitch=(side+2)*channels;
         const S name="bbox_head.cls_convs.0.conv";
@@ -696,7 +711,13 @@ struct Net {
         if(x.n!=100 || x.c!=channels || packed.size()!=oc*k || biases.size()!=oc)
             throw std::logic_error("unexpected DET head shape");
         T out(side,oc,&arena);
-        ranges(side,[&](int begin,int end){
+        // The score and regression heads each consume the second 3x3
+        // feature map. Keep both one-pixel halos, including real values
+        // beyond the visible rectangle. Keep the physical stride unchanged.
+        const int height=std::min(side,(h+3)/4+2);
+        const int width=std::min(side,((w+3)/4+2+11)/12*12);
+        if(height<side)std::fill_n(out.a.data()+height*side*oc,(side-height)*side*oc,0.f);
+        ranges(height,[&](int begin,int end){
             // Per-worker halo and three rotating rows, including zero side borders.
             V ring(3*pitch),patch(4*k);
             auto fill=[&](int y,float* row){
@@ -707,7 +728,7 @@ struct Net {
                 float sy=std::clamp(y*.25f-.375f,0.f,99.f);
                 int iy=int(sy),y1=std::min(iy+1,99);
                 float v=sy-iy;
-                for(int j=0;j<side;j++){
+                for(int j=0;j<std::min(width+1,side);j++){
                     float sx=std::clamp(j*.25f-.375f,0.f,99.f);
                     int ix=int(sx),x1=std::min(ix+1,99);
                     float u=sx-ix;
@@ -726,17 +747,18 @@ struct Net {
                 int j=0;
 #if defined(_M_X64) || defined(__x86_64__)
                 const bool wide=cpu.avx2();
-                if(wide)for(;j+6<=side;j+=6){
+                if(wide)for(;j+6<=width;j+=6){
                     const float* inputs[]={rows[0]+j*channels,rows[1]+j*channels,rows[2]+j*channels};
                     rec::avx_head6(inputs,packed.data(),dst+j*oc);
                 }
 #endif
-                for(;j<side;j+=4){
+                for(;j<width;j+=4){
                     for(int r=0;r<4;r++)for(int t=0;t<3;t++)
                         std::copy_n(rows[t]+(j+r)*channels,3*channels,patch.data()+r*k+t*3*channels);
                     rec::dot4(cpu,patch.data(),packed.data(),dst+j*oc,k,oc);
                 }
-                for(int i=0;i<side*oc;i++)dst[i]=std::max(dst[i]+biases[i%oc],0.f);
+                std::fill(dst+width*oc,dst+side*oc,0.f);
+                for(int i=0;i<width*oc;i++)dst[i]=std::max(dst[i]+biases[i%oc],0.f);
                 std::rotate(rows,rows+1,rows+3);
             }
         });
@@ -779,7 +801,7 @@ struct Net {
         });
         return result;
     }
-    T forward(T x)const{
+    T forward(T x,int h,int w)const{
         {
             LW_SCOPE("det.backbone");
             x=stem(std::move(x));
@@ -790,7 +812,7 @@ struct Net {
             x=bias(bias(x,"neck.lateral_convs.0.conv"),"neck.fpn_convs.0.conv");
         }
         LW_SCOPE("det.head");
-        auto head=stream_head(x);
+        auto head=stream_head(x,h,w);
         return bias(head,"bbox_head.cls_convs.1.conv",true);
     }
 };
@@ -825,7 +847,7 @@ std::vector<Region> Detector::detect(const rec::Crop& img)const{
     }else
 #endif
     {
-        feature=net.forward(prepare(img,h,w));
+        feature=net.forward(prepare(img,h,w),h,w);
         auto scores=net.bias(feature,"bbox_head.out_conv_cls_dense");
         for(int y=0;y*4<h;y++)for(int x=0;x*4<w;x++){
             int i=y*400+x;

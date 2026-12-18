@@ -151,3 +151,10 @@ ctest --test-dir build/perf-cpu -C Release --output-on-failure
 - 两个单通道分类卷积共用打包面板。按原阈值和排名取最多 2000 个候选后再计算 14 个轮廓系数。AVX2 QK 支持剩余键，最后一个查询块向前滑动，Softmax 不补零。新增 9、15、140 键测试。通用查询转置无稳定收益，已撤掉。
 - cmake -S . -B build/cpu-sparse -G "Visual Studio 17 2022" -A x64，cmake --build build/cpu-sparse --config Release --parallel，ctest --test-dir build/cpu-sparse -C Release --output-on-failure 最终通过 13/13。初次编译 lambda 常量维度错误已修复。重建 build/vkbench 并用 tests/parity/vulkan.py --index 1 --modes 3 --repeat 1 验证 16 行。
 - 严格 FP32 的 20 页整图逐项一致，均值 1982.59 → 1973.35 ms，下降 0.47%，13 页更快。40×112 单行 128.10 → 107.32 ms，下降 16.22%。整图未达到显著加速。未测 Fast FP32 或其他 CPU。下一步按实际文字行尺寸分布复测并分析宽投影。
+
+## 2026-12-18 | CPU 整图检测优化
+
+- 在 v1.1.0 基础上增加 AVX2 稀疏通道投影、6 组权重复用、检测头有效区域计算及稀疏内核对照测试。保留官方权重、分辨率、阈值、REC 和 C ABI。
+- `cmake --build build/cpu-1218 --config Release --parallel` 成功，`ctest --test-dir build/cpu-1218 -C Release --output-on-failure` 通过 13/13。用 `python tools/perf/run_ab.py --interleave` 进行 8 线程整图测试，20 页两轮平均耗时下降 8.36%，24 张 SROIE 单轮下降 3.28%，输出逐项一致。收据首次变慢的 3 张另测两轮均加快，保留首测。另测 10 张边界裁图，DET 输出一致。
+- `check_rec_rounding.py --max-delta 0` 通过。首次运行 `score_receipts.py` 缺少 Shapely，添加本机已有的 build/perf-py 到 PYTHONPATH 后通过。CER、整行准确率和框 IoU 不变。详见 [性能记录与命令](PERFORMANCE.md)。
+- 未运行远端 CI、Fast FP32 或 Vulkan 测试。下一步优先分析密集页的 REC 编码器和跨行调度，以及不同 CPU 的稀疏投影阈值。

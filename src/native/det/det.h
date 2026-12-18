@@ -11,6 +11,7 @@ struct Detector {
     struct Filter {
         int oc,ic,k;
         std::vector<float> values;
+        bool sparse=false;
     };
     std::unordered_map<std::string,Filter> filters;
     std::unordered_map<std::string,std::vector<float>> params;

@@ -354,6 +354,87 @@ static void project(const float* x,const float* weights,float* dst,
         }
     }
 }
+// Six pixels share one ordered list of active input channels. A K panel
+// bounds per-call scratch to 21 KiB for six tiles.
+// Only DET projections with finite weights opt in.
+struct ActiveChannel {
+    int index;
+    float value[6];
+};
+
+static int compact6(const float* x,int pitch,int count,ActiveChannel* active){
+    int used=0;
+    for(int k=0;k<count;k+=8){
+        auto bits=_mm256_loadu_ps(x+k);
+        for(int r=1;r<6;r++)bits=_mm256_or_ps(bits,_mm256_loadu_ps(x+r*pitch+k));
+        // Ignore the sign bit of both +0 and -0. Keep subnormals even
+        // when the caller uses denormals-are-zero.
+        auto magnitude=_mm256_slli_epi32(_mm256_castps_si256(bits),1);
+        int zero=_mm256_movemask_ps(_mm256_castsi256_ps(
+            _mm256_cmpeq_epi32(magnitude,_mm256_setzero_si256())));
+        for(int d=0;d<8;d++)if(!(zero&(1<<d))){
+            auto& a=active[used++];
+            a.index=k+d;
+            for(int r=0;r<6;r++)a.value[r]=x[r*pitch+k+d];
+        }
+    }
+    return used;
+}
+
+static void sparse6(const ActiveChannel* active,int count,const float* w,
+                    float* dst,int full_k,int n,bool first){
+    __m256 lo[6],hi[6];
+    for(int r=0;r<6;r++){
+        lo[r]=first?_mm256_setzero_ps():_mm256_loadu_ps(dst+r*n);
+        hi[r]=first?_mm256_setzero_ps():_mm256_loadu_ps(dst+r*n+8);
+    }
+    for(int i=0;i<count;i++){
+        const auto a=w+active[i].index*8;
+        auto left=_mm256_loadu_ps(a),right=_mm256_loadu_ps(a+8*full_k);
+        for(int r=0;r<6;r++){
+            auto v=_mm256_broadcast_ss(active[i].value+r);
+            lo[r]=accumulate8(lo[r],v,left);
+            hi[r]=accumulate8(hi[r],v,right);
+        }
+    }
+    for(int r=0;r<6;r++){
+        _mm256_storeu_ps(dst+r*n,lo[r]);
+        _mm256_storeu_ps(dst+r*n+8,hi[r]);
+    }
+}
+
+void avx_det_project(const float* x,const float* weights,float* dst,
+                     int rows,int channels,int full_k,int offset,int n){
+    constexpr int step=128,groups=6;
+    ActiveChannel active[groups][step];
+    int used[groups];
+    int m=0;
+    while(m+6<=rows){
+        const int blocks=std::min(groups,(rows-m)/6);
+        for(int k=0;k<channels;k+=step){
+            const int width=std::min(step,channels-k);
+            for(int g=0;g<blocks;g++)
+                used[g]=compact6(x+(m+6*g)*channels+k,channels,width,active[g]);
+            // Reuse each pair of Kx8 weight panels across multiple tiles.
+            for(int j=0;j<n;j+=16){
+                auto w=weights+j*full_k+(offset+k)*8;
+                for(int g=0;g<blocks;g++){
+                    auto out=dst+(m+6*g)*n+j;
+                    const int count=used[g];
+                    if(count*4<=width*3){
+                        if(count || offset+k==0)sparse6(active[g],count,w,out,full_k,n,offset+k==0);
+                    }else{
+                        auto src=x+(m+6*g)*channels+k;
+                        slice_tile<6>(src,w,out,width,channels,full_k,n,offset+k==0);
+                    }
+                }
+            }
+        }
+        m+=blocks*6;
+    }
+    if(m<rows)project<true>(x+m*channels,weights,dst+m*n,rows-m,channels,full_k,offset,n,n);
+}
+
 void avx_project_slice(const float* x,const float* weights,float* dst,
                        int rows,int channels,int full_k,int offset,int n){
     project<false>(x,weights,dst,rows,channels,full_k,offset,n,n);

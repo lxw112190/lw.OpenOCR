@@ -29,6 +29,35 @@ static float madd(float acc,float a,float b){
     return acc+a*b;
 #endif
 }
+static bool check_sparse_projection(){
+#if defined(_M_X64) || defined(__x86_64__)
+    if(!lw::auto_cpu().avx2())return true;
+    // One full group and every possible tail. Alternate empty, mixed and
+    // dense tiles within a group and cross the 128-channel panel boundary.
+    constexpr int n=48,k=96+192+256;
+    Vec weights(n*k);
+    for(int i=0;i<n*k;i++)weights[i]=float(i*23%101-50)/13;
+    for(int rows:{1,6,35,36,37,38,39,40,41,79}){
+        Vec dense(rows*n,17.f),sparse=dense;
+        int offset=0;
+        for(int width:{96,192,256}){
+            Vec x(width*rows);
+            for(int r=0;r<rows;r++)for(int i=0;i<width;i++){
+                const int kind=(r/6+offset/32+i/128)%5;
+                const bool keep=kind==4 || (kind==3 && i%4!=0)
+                    || (kind==2 && i%4==0) || (kind==1 && r%6==5 && i%8==7);
+                x[r*width+i]=keep?float((r*11+i*7)%43-21)/17:((r+i)%2?-0.f:0.f);
+            }
+            avx_project_slice(x.data(),weights.data(),dense.data(),rows,width,k,offset,n);
+            avx_det_project(x.data(),weights.data(),sparse.data(),rows,width,k,offset,n);
+            if(sparse!=dense)return false;
+            offset+=width;
+        }
+    }
+#endif
+    return true;
+}
+
 static bool check_avx_blocks(){
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
@@ -250,7 +279,7 @@ static bool check_pool() {
 
 int main(int argc,char** argv) {
     if(argc==2 && std::string(argv[1])=="--exhaustive-exp")return exhaustive_exp();
-    if(argc==1 && (!check_exp_paths() || !check_avx_blocks() || !check_attention() || !check_pool()))return 23;
+    if(argc==1 && (!check_exp_paths() || !check_avx_blocks() || !check_sparse_projection() || !check_attention() || !check_pool()))return 23;
     uint8_t pixels[64]={255,0,0,255,0,0,0,0,255,0,0,255,0,0};
     Crop c{pixels,14,8,2,2,Format::RGB};
     auto rgb=preprocess(c);

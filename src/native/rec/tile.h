@@ -25,6 +25,10 @@ void avx_head6(const float* const* rows,const float* weights,float* dst);
 void avx_project_panel(const float* x,const float* weights,float* dst,
                        int rows,int channels,int full_k,int offset,int n,int columns);
 #endif
+// Ordered DET projection for finite weights, channels divisible by 8,
+// n divisible by 16. Retain previous FP32 sums when offset is nonzero.
+void avx_det_project(const float* x,const float* weights,float* dst,
+                     int rows,int channels,int full_k,int offset,int n);
 void avx_project_slice(const float* x,const float* weights,float* dst,
                        int rows,int channels,int full_k,int offset,int n);
 void avx_sixteen_bn(const float*,const float*,float*,int,int,const float*,const float*,const float*,bool);

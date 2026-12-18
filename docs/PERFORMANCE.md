@@ -447,3 +447,41 @@ Ryzen 7 7735H, Release FP32, CPU AUTO, v1.0.0 source build (DLL SHA-256 prefix 3
 | full-ar, 8 threads | page.ppm | 2627.37 → 1909.34 | 588.9 → 412.6 | 132 → 162 |
 
 Full CTC improved in all 40 pairs. The 283 records matched exactly across the 20 pages, including synthetic inputs. This comparison measures output parity, not accuracy against human labels. The single-input results should not be extrapolated to a corpus.
+
+## 2026-12-18 | Windows x64 CPU 检测投影与有效区域
+
+本机 Ryzen 7 7735H，MSVC 19.40，Release，默认 Strict FP32，AUTO 选择 AVX2，8 线程。基线沿用 v1.1.0 发布对比中的 CPU DLL（SHA-256 前缀 `9c1e17f1e266`），候选基于 `337f84f`（DLL 前缀 `327c12172a1a`）。两个常驻进程按页交替，第二轮交换先后。单独的冷调用和加载时间不计入均值，内存为各轮进程峰值工作集的平均值。
+
+| 整图 CTC | 配对加快次数 | 平均整图 ms | 平均 DET ms | 峰值工作集 MiB |
+|---|---:|---:|---:|---:|
+| 20 页回归集，含合成页，两轮 | 40/40 | 1552.90 → 1423.02（−8.36%） | 857.67 → 737.57 | 398.47 → 398.70 |
+| 24 张 SROIE 收据，一轮 | 21/24 | 4908.77 → 4747.64（−3.28%） | 1291.62 → 1062.86 | 501.10 → 498.40 |
+
+回归集两轮均值分别为 1535.29 → 1396.69 和 1570.50 → 1449.35 ms。每轮 283 条预测均逐项相同。收据的 1503 条预测无增删，文字、置信度、多边形、四边形一致。按 1430 条原始标注计，两版 CER 均为 31.82%，整行准确率 59.16%，1316 个匹配框的平均 IoU 为 0.830222。
+
+收据逐页配对速度比中位数为 1.073×。首次 006、016、021 变慢，006 的整图耗时从 4129 ms 增至 6573 ms。独立反序复测这三页两轮，6/6 加快，速度比 1.022×～1.105×。表内保留首次全部数据，复测没有替换任何样本。单轮收据数据波动大，仍需跨机器复核。
+
+### 实现与验证
+
+- 在商品页和 page-19 的临时采样中，部分宽投影的 6 个相邻位置有 62%～69% 的通道同时为零。现在按 128 个通道分块，保留至少一个位置非零的通道索引和原始值。跳过率低于 25% 时使用稠密内核。非有限权重禁用跳过。各输出仍按原始通道顺序累加，最多 6 组位置共用权重，活动通道数组占用 21 KiB 栈空间。
+- 检测头仍使用原 1600×1600 输入、400×400 物理步长及相同插值坐标。上采样后第一层只计算内容区和后续两个 3×3 卷积需要的边界，按 12 个位置对齐宽度并限制在 400 以内。另以 page.ppm 左上角裁片测试 DET，长边 500、短边 2、17、136、137、499，横竖各一组，10/10 结果一致。
+- 新增稀疏投影对稠密投影的逐值测试，包括全零、部分激活、稠密、分段累加和尾行。Windows Release CTest 13/13 通过。未测试 Fast FP32、其他 CPU 或 Vulkan 性能。
+
+### 复测
+
+使用未创建过的输出目录。基线 DLL 可从 v1.1.0 的默认 CPU 配置构建后单独留存。
+
+```powershell
+cmake -S . -B build/cpu-1218 -G "Visual Studio 17 2022" -A x64
+cmake --build build/cpu-1218 --config Release --parallel
+ctest --test-dir build/cpu-1218 -C Release --output-on-failure
+$opts='--base','build/cpu-sparse/Release/lw_openocr.dll','--candidate','build/cpu-1218/Release/lw_openocr.dll','--mode','full','--threads','8','--warmup','0','--iterations','1','--interleave'
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+$receipts=(Get-ChildItem build/sroie/*.ppm).FullName
+python tools/perf/run_ab.py @opts --rounds 2 --output build/cpu-1218/full $pages
+python tools/perf/run_ab.py @opts --rounds 1 --output build/cpu-1218/real $receipts
+python tools/perf/run_ab.py @opts --rounds 2 --output build/cpu-1218/recheck build/sroie/006.ppm build/sroie/016.ppm build/sroie/021.ppm
+python tools/perf/check_rec_rounding.py build/cpu-1218/real/0-base.json build/cpu-1218/real/0-candidate.json --max-delta 0
+$env:PYTHONPATH=(Resolve-Path build/perf-py).Path
+python tools/perf/score_receipts.py build/cpu-1218/real/0-base.json build/cpu-1218/real/0-candidate.json build/sroie
+```
