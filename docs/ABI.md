@@ -30,6 +30,8 @@ foreach (var region in page.Items)
 
 OcrMode.Detect 只需要 det 子目录。SDK 会复制 Polygon 和 Quad。整图模式按检测顺序分批裁剪，再按尺寸分组执行 REC 并恢复顺序。单行接口仍默认 OcrMode.Line。
 
+多线程 CPU 整图识别共用一个线程池完成裁剪和识别。默认 CTC 配置可在同一工作队列中调度最多 128 个裁图，单个尺寸组的逻辑批上限仍为 32。裁图 RGB 像素按每个窗口 32 MiB 预留预算，单张有效裁图超过预算时单独处理。此预算不包括模型、原图或推理工作区。
+
 ### CPU 指令集与并行
 
 CPU FP32 下可通过 `cfg.cpu_isa` 或 C# 的 `OpenOcrOptions.RequestedIsa` 设置执行策略，默认 AUTO。线程上限包含调用者，单行、整图和检测共用同一套策略。多行优先按行并行。只有一个识别任务时，可在较大的矩阵乘法和注意力中分工。逻辑分组不等于将多行合并为一个张量。
@@ -44,7 +46,7 @@ CPU FP32 下可通过 `cfg.cpu_isa` 或 C# 的 `OpenOcrOptions.RequestedIsa` 设
 
 ### 计时口径
 
-同一调用内设置 lwocr_config.threads 或 OpenOcrOptions.Threads（1–8，默认 1）。识别任务共享只读权重，按原输入顺序返回。DET 在同一线程预算内按空间区域并行，检测结束后再执行 REC。各 REC 阶段时间为线程用时之和，可能超过 TotalMs，端到端比较使用 TotalMs。
+同一调用内设置 lwocr_config.threads 或 OpenOcrOptions.Threads（1–8，默认 1）。识别任务共享只读权重，按原输入顺序返回。DET 在同一线程预算内按空间区域并行，检测结束后再执行 REC。crop_ms 为本次调用各裁剪窗口的墙钟时间之和，包含调度等待。各 REC 阶段时间为线程用时之和，可能超过 TotalMs，端到端比较使用 TotalMs。
 
 ### AR 接口
 

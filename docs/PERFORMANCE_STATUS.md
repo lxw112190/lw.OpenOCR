@@ -158,3 +158,33 @@ ctest --test-dir build/perf-cpu -C Release --output-on-failure
 - `cmake --build build/cpu-1218 --config Release --parallel` 成功，`ctest --test-dir build/cpu-1218 -C Release --output-on-failure` 通过 13/13。用 `python tools/perf/run_ab.py --interleave` 进行 8 线程整图测试，20 页两轮平均耗时下降 8.36%，24 张 SROIE 单轮下降 3.28%，输出逐项一致。收据首次变慢的 3 张另测两轮均加快，保留首测。另测 10 张边界裁图，DET 输出一致。
 - `check_rec_rounding.py --max-delta 0` 通过。首次运行 `score_receipts.py` 缺少 Shapely，添加本机已有的 build/perf-py 到 PYTHONPATH 后通过。CER、整行准确率和框 IoU 不变。详见 [性能记录与命令](PERFORMANCE.md)。
 - 未运行远端 CI、Fast FP32 或 Vulkan 测试。下一步优先分析密集页的 REC 编码器和跨行调度，以及不同 CPU 的稀疏投影阈值。
+
+## 2026-12-18 | x64 CPU REC 投影和 Attention
+
+- 新增 6×16 AVX2 投影、偏置合并、CTC 直接写入、16 查询 QK 和严格 Softmax 合并循环。新增条带边界、奇数输出步长及双组查询独立性检查。官方模型、CTC 解码、DET、公开 ABI 不变。
+- `cmake --build build/cpu-1218 --config Release --parallel` 和 `ctest --test-dir build/cpu-1218 -C Release --output-on-failure` 通过 13/13，含本机静态 CRT 指数穷举零差异。另用 `cmake --build build/pair --config Release --parallel --target pair_isolation rec_tests` 和 `ctest --test-dir build/pair -C Release -R "pair_isolation|rec_boundaries" --output-on-failure` 通过 2/2。
+- 对 bf452c4 用 run_ab.py 做两轮严格配对。单行 CTC 平均减少 4.32%，8 线程 20 页整图减少 1.56%。24 张收据整体持平，峰值工作集增加 1.09 MiB。两组预测均逐项一致。详见 [性能与复测](PERFORMANCE.md)。
+- 尚未验证其他 CPU、Fast FP32、Vulkan 或远端 CI。下一步优先在固定负载环境测多线程宽投影的权重带宽与各线程等待时间，密集页收益仍未确认。
+
+## 2026-12-19 | CPU 整图跨批调度与并行裁剪
+
+- 调整 AVX2 投影分块与累加器清零，向量化二维 RoPE，提前释放编码器临时缓冲区。多线程 CPU CTC 默认最多同时调度 128 行，保持每个尺寸组的逻辑批限制和输出顺序。裁剪复用原有线程池，按像素预算分批。
+- `cmake --build build/cpu-1218 --config Release --parallel` 成功，`ctest --test-dir build/cpu-1218 -C Release --output-on-failure` 通过 13/13。另在 build/pair 下执行 pair_isolation 和 rec_boundaries，2/2 通过。首次单独采集跟踪时遗漏 run_ab.py 的 --output，补齐后完成，95 条预测与基线一致。
+- 相对 `bf452c4`，8 线程两轮整图对照中 20 页回归集平均耗时下降 5.20%，24 张 SROIE 收据下降 11.68%，峰值工作集分别增加 4.01、3.24 MiB。4 线程另测 4 张图，下降 6.58%。`check_rec_rounding.py --max-delta 0` 全部通过，`score_receipts.py` 的 CER、整行准确率与框 IoU 不变。详见 [性能与复测](PERFORMANCE.md)。
+- 未运行远端 CI、其他 CPU、Fast FP32 或 Vulkan 验证。下一步聚焦宽投影的权重读取和中间激活分配，在同机交替测试下验证工作集和整图收益。
+
+## 2026-12-19 | CPU REC 宽投影、缓冲区复用与分段解码
+
+- 门控投影共享打包输入，按 K 顺序分块。复用 QKV、扩张和下采样工作区，AVX2 行级 CTC 每段最多 48 步，跨段保留解码状态。增加投影尾块、词表逐元素、跨段重复与空白、跨行复用测试。
+- `cmake --build build/cpu-1218 --config Release --parallel` 成功，`ctest --test-dir build/cpu-1218 -C Release --output-on-failure` 通过 13/13。build/pair 下单独构建并运行 pair_isolation 与 rec_boundaries，2/2 通过。
+- 以本地上一轮 DLL `bab779531a37` 对比 `ec418fb169ac`，两轮交替整图计时。8 线程回归集 20 页持平（+0.07%），24 张收据耗时减少 1.26%、峰值工作集下降 11.11 MiB。4 线程四张图耗时减少 2.69%。跟踪 95 行收据的单请求累计分配量从 1193.48 降至 507.00 MiB。
+- 首次核验时 4 线程报告尚未生成，等待结束后重跑 `check_rec_rounding.py --max-delta 0`，六组均通过。收据原文 CER、整行准确率和匹配框 IoU 不变。详见 [性能与复测](PERFORMANCE.md)。
+- 未验证远端 CI、其他 CPU、Fast FP32 或 Vulkan。下一步重点验证门控前馈层的跨行权重复用，使用整图墙钟时间判断收益。
+
+## 2026-12-19 | 实验性 AVX2 REC 激活与 Softmax
+
+- 五图双轮试跑中现有双行配置慢 3.54%，没有启用。6×16 面板合并调用慢 1.75%，已撤回。新增默认关闭的 `LWOCR_FAST_GELU`，让 `LWOCR_FAST_SOFTMAX` 可独立于全局 FMA 使用。新增 GELU 数值边界与 REC 置信度阈值检查。
+- `cmake -S . -B build/gelu -G "Visual Studio 17 2022" -A x64 -DLWOCR_FAST_GELU=ON -DLWOCR_FAST_SOFTMAX=ON`，`cmake --build build/gelu --config Release --parallel` 成功，`ctest --test-dir build/gelu -C Release --output-on-failure` 通过 13/13。首次仅开启 GELU 的 abi_rec 测试在标量与 AVX2 的零容差比较处失败，调整为仅实验构建跨 ISA 沿用 Fast 的 1e-5 容差，同 ISA 仍精确比较。组合实验 ABI 用例分差 7.45e-9。
+- `python tools/perf/test_rec_rounding.py -v` 通过 3/3。首次读取回归集第二轮报告时文件仍未生成，结束后分别核对全部六份配对报告。两轮 8 线程回归集耗时下降 6.55%，收据下降 10.20%，4 线程四图下降 10.44%。检测和文字逐项一致，REC 最大分差 9.18e-6，五档阈值均未改变判断。SROIE 标注评分不变。详见 [性能与复测](PERFORMANCE.md)。
+- 默认构建 `build/cpu-1218` 的 rec_boundaries、abi_layout_errors、abi_rec 通过 3/3，三图 127 个区域与上一轮严格版完全一致。另建 `build/gelu-fma`，同时开启 FAST_FP32、FAST_GELU、FAST_SOFTMAX、STREAM_FFN，rec_boundaries 和 abi_rec 通过 2/2。
+- 未做远端 CI、其他 CPU、Vulkan 或 GUI 计时。下一步优先增加独立中文真实长行、密集页与跨设备验证，在此之前保留默认 Strict FP32。

@@ -8,7 +8,15 @@ namespace lw::rec {
 void avx_depthwise(const float*,const float*,float*,int,int,int,int,int,int,int);
 void avx_local(const float*,const float*,const float*,float*,int,int,int);
 void avx_exp(float*,int,float);
+#ifdef LWOCR_FAST_GELU
+// Expanded REC channels are always a multiple of eight.
+void avx_gelu(float* data,int count);
+#endif
 void avx_swiglu(float*,const float*,int);
+// Q and K heads have 32 channels. The 160x16 table interleaves cos and sin.
+void avx_rope(float* qkv,int tokens,int width,int height,int c,const float* rotations);
+// Two consecutive [n,8] blocks for 16 queries, n >= 16.
+void avx_qk16(const float*,int,const float*,float*,int);
 // Eight queries, n real keys. Shared scratch layout is [n,8].
 void avx_qk8(const float*,int,const float*,float*,int);
 void avx_attention8(float*,const float*,float*,int,int);
@@ -32,6 +40,13 @@ void avx_det_project(const float* x,const float* weights,float* dst,
 void avx_project_slice(const float* x,const float* weights,float* dst,
                        int rows,int channels,int full_k,int offset,int n);
 void avx_sixteen_bn(const float*,const float*,float*,int,int,const float*,const float*,const float*,bool);
+// Even rows, columns a multiple of 16, n is the destination pitch.
+void avx_rec_project(const float* x,const float* w,float* dst,int rows,int k,int n,
+                     int columns,const float* bias);
+// Full gate/value projections share a packed input. Output holds two
+// consecutive [rows,hidden] matrices, with hidden a multiple of 16.
+void avx_rec_pair_project(const float* x,const float* gate,const float* value,
+                          float* dst,int rows,int k,int hidden);
 void avx_sixteen(const float*,const float*,float*,int,int);
 void avx_token(const float*,const float*,float*,int,int);
 void avx_rows(const float*,const float*,float*,int,int,int);

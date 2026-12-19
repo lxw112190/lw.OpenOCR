@@ -1,4 +1,5 @@
 #include "decode.h"
+#include "det.h"
 #include "tile.h"
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,40 @@ static float madd(float acc,float a,float b){
     return acc+a*b;
 #endif
 }
+static bool check_rec_projection(){
+#if defined(_M_X64) || defined(__x86_64__)
+    if(!lw::auto_cpu().avx2())return true;
+    // Exercise strip boundaries, every even tail and a CTC-like output
+    // pitch. The caller owns the final five vocabulary entries.
+    constexpr int columns=32;
+    for(int k:{256,384,640,1024})for(int rows:{2,4,6,24,26,28,96,98,100}){
+        Vec weights(columns*k),x(rows*k),bias(columns);
+        for(int i=0;i<columns*k;i++)weights[i]=float(i*23%101-50)/13;
+        for(int i=0;i<rows*k;i++)x[i]=float(i*13%37-18)/17;
+        for(int i=0;i<columns;i++)bias[i]=float(i-12)/19;
+        Vec ref(rows*columns);
+        avx_project_slice(x.data(),weights.data(),ref.data(),rows,k,k,0,columns);
+        Vec other=weights;
+        std::reverse(other.begin(),other.end());
+        Vec pair(2*rows*columns),right(rows*columns);
+        avx_project_slice(x.data(),other.data(),right.data(),rows,k,k,0,columns);
+        avx_rec_pair_project(x.data(),weights.data(),other.data(),pair.data(),rows,k,columns);
+        if(!std::equal(ref.begin(),ref.end(),pair.begin()) ||
+           !std::equal(right.begin(),right.end(),pair.begin()+rows*columns))return false;
+        for(int n:{columns,columns+5}){
+            Vec y(rows*n,-17.f);
+            auto b=n==columns?nullptr:bias.data();
+            avx_rec_project(x.data(),weights.data(),y.data(),rows,k,n,columns,b);
+            for(int i=0;i<rows;i++)for(int j=0;j<n;j++){
+                float expected=j<columns?ref[i*columns+j]+(b?b[j]:0.f):-17.f;
+                if(y[i*n+j]!=expected)return false;
+            }
+        }
+    }
+#endif
+    return true;
+}
+
 static bool check_sparse_projection(){
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
@@ -142,6 +177,40 @@ static bool check_avx_blocks(){
     return true;
 }
 
+static bool check_gelu(){
+#if defined(LWOCR_FAST_GELU) && (defined(_M_X64) || defined(__x86_64__))
+    if(!lw::auto_cpu().avx2())return true;
+    double max_error=0;
+    auto verify=[&](const float* input){
+        float y[10];
+        y[0]=y[9]=-17.f;
+        std::copy_n(input,8,y+1);
+        avx_gelu(y+1,8);
+        if(y[0]!=-17.f || y[9]!=-17.f)return false;
+        for(int i=0;i<8;i++){
+            const double x=input[i],v=y[1+i];
+            const double ref=0.5*x*std::erfc(-x/std::sqrt(2.));
+            if(!std::isfinite(v) || std::signbit(v)!=std::signbit(x))return false;
+            max_error=std::max(max_error,std::abs(v-ref));
+        }
+        return true;
+    };
+    float x[8];
+    for(int i=-8*65536;i<8*65536;i+=8){
+        for(int j=0;j<8;j++)x[j]=float(i+j)/65536;
+        if(!verify(x))return false;
+    }
+    for(float t:{-6.f,-3.f,0.f,3.f,6.f}){
+        const float edge[]={std::nextafter(t,-INFINITY),t,std::nextafter(t,INFINITY),
+                            -0.f,0.f,-1000.f,1000.f,8.f};
+        if(!verify(edge))return false;
+    }
+    std::cout<<"AVX2 GELU max absolute error vs double: "<<max_error<<"\n";
+    if(max_error>6e-7)return false;
+#endif
+    return true;
+}
+
 static bool check_exp_paths(){
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
@@ -195,16 +264,48 @@ static int exhaustive_exp(){
     return 77;
 }
 
+static bool check_rope(){
+#if defined(_M_X64) || defined(__x86_64__)
+    if(!lw::auto_cpu().avx2())return true;
+    Vec angles(160*16);
+    for(int i=0;i<160*16;i++)angles[i]=float(i%293-133)/17;
+    for(int c:{256,384})for(int width:{16,28,160}){
+        const int height=5,tokens=2*height*width;
+        Vec x(tokens*3*c);
+        for(size_t i=0;i<x.size();i++)x[i]=float(int(i%89)-44)/9;
+        auto ref=x;
+        for(int i=0;i<tokens;i++)for(int j=0;j<2*c;j+=2){
+            int pos=j%32<16?i/width%height:i%width;
+            const auto a=angles.data()+pos*16+j%16;
+            auto p=ref.data()+i*3*c+j;
+            const float u=p[0],v=p[1];
+            p[0]=u*a[0]-v*a[1];
+            p[1]=u*a[1]+v*a[0];
+        }
+        avx_rope(x.data(),tokens,width,height,c,angles.data());
+        if(x!=ref)return false;
+    }
+#endif
+    return true;
+}
+
 static bool check_attention() {
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
-    for(int n:{8,9,15,24,120,128,140,544,640}){
+    for(int n:{8,9,15,16,17,24,120,128,140,544,640}){
         constexpr int stride=64;
         Vec dots(8*n),values(n*32),expected(8*stride,0.f),out=expected;
-        Vec queries(8*stride),keys(n*32),ref(8*n);
-        for(int i=0;i<8*stride;i++)queries[i]=float(i*37%811-400)/91;
+        Vec queries(16*stride),keys(n*32),ref(8*n);
+        for(int i=0;i<16*stride;i++)queries[i]=float(i*37%811-400)/91;
         for(int i=0;i<n*32;i++)keys[i]=float(i*23%419-209)/73;
         avx_qk8(queries.data(),stride,keys.data(),dots.data(),n);
+        if(n>=16){
+            Vec scores(16*n),second(8*n);
+            avx_qk16(queries.data(),stride,keys.data(),scores.data(),n);
+            avx_qk8(queries.data()+8*stride,stride,keys.data(),second.data(),n);
+            if(!std::equal(dots.begin(),dots.end(),scores.begin()) ||
+               !std::equal(second.begin(),second.end(),scores.begin()+8*n))return false;
+        }
         for(int r=0;r<8;r++)for(int j=0;j<n;j++){
             for(int d=0;d<32;d++)ref[r*n+j]=madd(ref[r*n+j],queries[r*stride+d],keys[j*32+d]);
             if(dots[j*8+r]!=ref[r*n+j])return false;
@@ -249,6 +350,39 @@ static bool check_attention() {
     return true;
 }
 
+static bool check_crop_batch(){
+    using namespace lw::det;
+    uint8_t data[32*32*3];
+    for(size_t i=0;i<sizeof(data);i++)data[i]=uint8_t(i*37);
+    Crop im{data,sizeof(data),32*3,32,32,Format::RGB};
+    std::vector<Region> regions(129);
+    for(size_t i=0;i<regions.size();i++){
+        float x=float(i%15),y=float(i%17);
+        float w=i%2?4.f:8.f,h=i%2?8.f:4.f;
+        regions[i].quad={P{x,y},P{x+w,y},P{x+w,y+h},P{x,y+h}};
+    }
+    lw::CpuPool pool(4);
+    for(size_t limit:{0u,1u,31u,32u,33u,127u,128u,129u}){
+        auto patches=crop_batch(im,regions.data(),limit,pool);
+        if(patches.size()!=limit)return false;
+        for(size_t i=0;i<limit;i++){
+            auto expected=crop(im,regions[i].quad);
+            const auto& p=patches[i];
+            if(p.w!=expected.w || p.h!=expected.h || p.pixels!=expected.pixels)return false;
+        }
+    }
+    constexpr size_t bytes=8*4*3;
+    for(size_t budget:{bytes-1,bytes,2*bytes-1,2*bytes}){
+        if(crop_batch(im,regions.data(),3,pool,budget).size()!=std::max(size_t(1),budget/bytes))
+            return false;
+    }
+    auto saved=regions[3].quad;
+    regions[3].quad={P{0,0},P{4,4},P{8,8},P{12,12}};
+    try {crop_batch(im,regions.data(),4,pool);return false;} catch(const std::runtime_error&){}
+    regions[3].quad=saved;
+    return crop_batch(im,regions.data(),4,pool).size()==4;
+}
+
 static bool check_pool() {
     for(int size:{1,2,4,8}){
         lw::CpuPool pool(size);
@@ -279,7 +413,8 @@ static bool check_pool() {
 
 int main(int argc,char** argv) {
     if(argc==2 && std::string(argv[1])=="--exhaustive-exp")return exhaustive_exp();
-    if(argc==1 && (!check_exp_paths() || !check_avx_blocks() || !check_sparse_projection() || !check_attention() || !check_pool()))return 23;
+    if(argc==1 && (!check_gelu() || !check_exp_paths() || !check_avx_blocks() || !check_sparse_projection() ||
+                   !check_rec_projection() || !check_rope() || !check_attention() || !check_crop_batch() || !check_pool()))return 23;
     uint8_t pixels[64]={255,0,0,255,0,0,0,0,255,0,0,255,0,0};
     Crop c{pixels,14,8,2,2,Format::RGB};
     auto rgb=preprocess(c);
@@ -299,6 +434,17 @@ int main(int argc,char** argv) {
     if(decode({0,99,0, 0,99,0, 99,0,0, 0,99,0, 0,0,99},chars).text!=u8"AA\u5b57") return 9;
     if(decode({1,1,1},chars).score!=0) return 10;
     if(decode({-1000,1000,1000},chars).text!="A") return 11;
+    // Verify that CTC repeat suppression continues across strips, while a
+    // blank at the join permits the next occurrence of the same character.
+    for(int split:{1,2,3,4}){
+        const Vec v={0,5,0, 0,3,0, 7,0,0, 0,6,0, 0,0,9};
+        CtcDecoder decoder(chars);
+        decoder.append(v.data(),split*3);
+        decoder.append(v.data()+split*3,v.size()-split*3);
+        auto actual=std::move(decoder).finish();
+        auto expected=decode(v,chars);
+        if(actual.text!=u8"AA\u5b57" || actual.score!=expected.score)return 24;
+    }
     if(argc==1) return 0;
     if(argc==3 && std::string(argv[2])=="--ar"){
         lw::Model ar(lw::Path(argv[1])/"rec_ar",true);

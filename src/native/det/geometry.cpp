@@ -1,5 +1,6 @@
 #include "det.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 namespace lw::det {
 namespace {
@@ -51,11 +52,41 @@ bool corners(Region& z,int w,int h){
     return std::abs(area)>=2&&width(q)>=2&&height(q)>=2;
 }
 
+static size_t patch_bytes(int w,int h){
+    if(w<2||h<2||size_t(w)>40000000/size_t(h))throw std::invalid_argument("crop dimensions");
+    return size_t(w)*h*3;
+}
+
+std::vector<Patch> crop_batch(const rec::Crop& im,const Region* regions,size_t count,
+                              CpuPool& pool,size_t budget){
+    // Admit one oversized crop alone so even a large valid line makes progress.
+    size_t n=0;
+    while(n<count){
+        const auto& q=regions[n].quad;
+        size_t bytes=patch_bytes(width(q),height(q));
+        if(bytes>budget && n)break;
+        ++n;
+        if(bytes>=budget)break;
+        budget-=bytes;
+    }
+    std::vector<Patch> patches(n);
+    std::atomic<size_t> next{0};
+    pool.run(int(std::min(n,size_t(pool.size()))),[&](int,int){
+        for(;;){
+            size_t i=next.fetch_add(1,std::memory_order_relaxed);
+            if(i>=n)break;
+            LW_SCOPE("crop");
+            patches[i]=crop(im,regions[i].quad);
+        }
+    });
+    return patches;
+}
+
 Patch crop(const rec::Crop& im,const Quad& q){
     int w=width(q),h=height(q);
-    if(w<2||h<2||size_t(w)*h>40000000)throw std::invalid_argument("crop dimensions");
+    const size_t bytes=patch_bytes(w,h);
     bool rotate=2*h>=3*w;
-    Patch out{rotate?h:w,rotate?w:h,std::vector<uint8_t>(size_t(w)*h*3)};
+    Patch out{rotate?h:w,rotate?w:h,std::vector<uint8_t>(bytes)};
     // Inverse perspective transform from the unit square.
     double a=q[1].x-q[2].x,b=q[3].x-q[2].x,c=q[1].y-q[2].y,d=q[3].y-q[2].y;
     double rx=q[0].x-q[1].x+q[2].x-q[3].x,ry=q[0].y-q[1].y+q[2].y-q[3].y;

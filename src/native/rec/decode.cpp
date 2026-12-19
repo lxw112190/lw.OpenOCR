@@ -53,12 +53,9 @@ std::string clean(Tokens ids,const std::vector<std::string>& chars,float score) 
 }
 }
 
-static Result decode_rows(const float* data,size_t size,const std::vector<std::string>& chars) {
-    size_t k=chars.size();
+void CtcDecoder::append(const float* data,size_t size) {
+    const size_t k=chars.size();
     if(!k || size%k) throw std::invalid_argument("invalid CTC dimensions");
-    size_t prev=0;
-    Tokens ids;
-    double sum=0;
     for(size_t i=0;i<size;i+=k) {
         const float* row=data+i;
         size_t best=0;
@@ -74,8 +71,17 @@ static Result decode_rows(const float* data,size_t size,const std::vector<std::s
         }
         prev=best;
     }
+}
+
+Result CtcDecoder::finish() && {
     float score=ids.empty()?0.f:float(sum/ids.size());
-    return {clean(ids,chars,score),score};
+    return {clean(std::move(ids),chars,score),score};
+}
+
+static Result decode_rows(const float* data,size_t size,const std::vector<std::string>& chars) {
+    CtcDecoder decoder(chars);
+    decoder.append(data,size);
+    return std::move(decoder).finish();
 }
 
 Result decode(const Vec& logits,const std::vector<std::string>& chars) {
@@ -126,6 +132,7 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
     std::atomic<size_t> next{0};
     auto worker=[&](){
       lwocr_timing local{};
+      Vec workspace;
       for(;;){
         size_t index=next.fetch_add(1);
         if(index>=jobs.size())break;
@@ -143,6 +150,8 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         auto t1=Clock::now();
         Clock::time_point t2;
         Vec logits;
+        const bool stream=!graph && !ar && group.count==1 && encoder->stream_ctc();
+        Clock::duration projected{};
         Encoder::Generation generated;
 #ifdef LWOCR_ENABLE_VULKAN
         if(graph){
@@ -158,11 +167,11 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
                 auto y=stem->run(second,group.h,group.w);
                 x.insert(x.end(),y.begin(),y.end());
             }
-            logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar,group.count);
+            logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar,group.count,stream?&workspace:nullptr);
             if(ar){LW_SCOPE("ar");generated=encoder->generate(logits);}
         }
         auto t3=Clock::now();
-        LW_SCOPE("decode");
+        LW_SCOPE(stream?"ctc.stream":"decode");
         if(ar){
             double sum=0;
             size_t count=0;
@@ -191,6 +200,21 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
                 float score=ids.empty()?0.f:float(sum/ids.size());
                 results[line?group.second:i]={clean(std::move(ids),characters,score),score};
             }
+        }else if(stream){
+            // No full [width,19685] tensor. Each strip includes all classes,
+            // so the greedy decision and denominator use their original order.
+            constexpr int strip=48;
+            CtcDecoder decoder(characters);
+            const auto& features=logits;
+            const int steps=group.w/4;
+            for(int first=0;first<steps;first+=strip){
+                auto begin=Clock::now();
+                encoder->ctc_rows(features,first,std::min(strip,steps-first),workspace);
+                projected+=Clock::now()-begin;
+                LW_SCOPE("decode");
+                decoder.append(workspace.data(),workspace.size());
+            }
+            results[i]=std::move(decoder).finish();
         }else if(group.count==2){
             const size_t length=logits.size()/2;
             results[i]=decode_rows(logits.data(),length,characters);
@@ -200,8 +224,8 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
             using Ms=std::chrono::duration<double,std::milli>;
             local.preprocess_ms+=Ms(t1-t0).count();
             local.rec_encoder_ms+=Ms(t2-t1).count();
-            local.rec_head_ms+=Ms(t3-t2).count();
-            local.decode_ms+=Ms(Clock::now()-t3).count();
+            local.rec_head_ms+=Ms(t3-t2+projected).count();
+            local.decode_ms+=Ms(Clock::now()-t3-projected).count();
         }
     }
       return local;

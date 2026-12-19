@@ -57,19 +57,19 @@ Vec Encoder::linear(const Vec& x,const std::string& name,int in,int out,bool bia
 static void project_block(CpuPolicy cpu,const float* x,const float* weights,float* y,
                           size_t rows,int in,int out,int n,const float* b) {
 #if defined(_M_X64) || defined(__x86_64__)
-    if(cpu.avx2() && n==out && n%16==0 && rows>=48 && in*n>=131072){
-        avx_project_slice(x,weights,y,int(rows),in,in,0,n);
-        if(b)for(size_t i=0;i<rows;i++)for(int j=0;j<out;j++)y[i*out+j]+=b[j];
+    if(cpu.avx2() && n==out && n%16==0 && rows>=48 && in*n>=65536){
+        avx_rec_project(x,weights,y,int(rows),in,n,n,b);
         return;
     }
-    // CTC projection: finish all tokens while a 128 KiB weight panel
-    // is hot. Only the final panel contains padded vocabulary entries.
+    // Write complete 16-column panels straight to the unpadded logits.
+    // Only the last partial panel needs a temporary padded row.
     if(cpu.avx2() && n>=4096 && in==256){
         LW_SCOPE("ctc.panels");
-        constexpr int panel=128;
-        alignas(32) float tile[8*panel];
-        for(int j=0;j<n;j+=panel){
-            const int width=std::min(panel,n-j), valid=std::min(width,out-j);
+        const int bulk=out/16*16;
+        avx_rec_project(x,weights,y,int(rows),in,out,bulk,b);
+        if(bulk<out){
+            alignas(32) float tile[8*16];
+            const int j=bulk,width=n-bulk,valid=out-bulk;
             for(size_t i=0;i<rows;){
                 const int block=rows-i>=8?8:4;
                 avx_rows(x+i*in,weights+j*in,tile,in,width,block);
@@ -173,8 +173,15 @@ void Encoder::feed_forward(Vec& x,const Vec& z,const std::string& name,int c,int
                 }else{
                     for(int i=0;i<m;i++)for(int k=0;k<panel;k++){
                         float v=gate[i*panel+k]+b1[j+k];
+#ifdef LWOCR_FAST_GELU
+                        gate[i*panel+k]=v;
+#else
                         gate[i*panel+k]=0.5f*v*(1.f+std::erf(v*0.7071067811865475f));
+#endif
                     }
+#ifdef LWOCR_FAST_GELU
+                    avx_gelu(gate,m*panel);
+#endif
                 }
                 avx_project_slice(gate,down,sum,m,panel,hidden,j,c);
             }
@@ -218,13 +225,17 @@ void Encoder::local(Vec& x,const std::string& name,int h,int w,int c,WorkerScrat
     expanded=linear(z,name+".pw1",c,c*4,true,std::move(expanded));
     {
         LW_SCOPE("gelu");
+#if defined(LWOCR_FAST_GELU) && (defined(_M_X64) || defined(__x86_64__))
+        if(cpu.avx2())avx_gelu(expanded.data(),int(expanded.size()));
+        else
+#endif
         for(float& v:expanded) v=0.5f*v*(1.f+std::erf(v*0.7071067811865475f));
     }
     z=linear(expanded,name+".pw2",c*4,c,true,std::move(z));
     residual(x,z);
 }
 
-Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int stride) const {
+Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int stride,[[maybe_unused]] Vec& patch_buffer) const {
     LW_SCOPE("down",name.c_str());
     const auto& a=param(name+".conv.weight");
     const auto& b=param(name+".conv.bias");
@@ -236,7 +247,8 @@ Vec Encoder::down(const Vec& x,const std::string& name,int h,int w,int c,int str
         // The two downsample layers have 1152/2304 inputs per row.
         // Gather in the original channel-major order, retaining one strip.
         constexpr int strip=24;
-        Vec patch(strip*c*9);
+        if(patch_buffer.size()<size_t(strip*c*9))patch_buffer.resize(strip*c*9);
+        auto& patch=patch_buffer;
         for(int image=0;image<images;image++)
         for(int base=0;base<h/stride*w;base+=strip){
             int count=std::min(strip,h/stride*w-base);
@@ -295,28 +307,34 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
     auto& z=tmp.z;
     z=x;
     norm(z,name+".norm1",c);
-    auto& qkv=tmp.qkv;
+    // A lane already assigned to a line owns its entire scratch. Local
+    // expansion and attention never overlap, so reuse the same allocation.
+    const bool tiled=cpu.avx2() && (!pool || !pool->available()) && tokens>=48;
+    auto& qkv=tiled?tmp.gate:tmp.qkv;
     qkv=linear(z,name+".qkv",c,3*c,true,std::move(qkv));
     {
         LW_SCOPE("rope");
         // All official shapes fit 160 positions on each axis. The frequencies
         // repeat across heads and blocks. Keep the scalar path as an oracle.
-        struct Rotation {float cs,sn;};
         static const auto rotations=[]{
-            std::array<Rotation,160*8> table;
+            std::array<float,160*16> table;
             for(int pos=0;pos<160;++pos)for(int d=0;d<8;++d){
                 float angle=float(pos)/std::pow(10000.f,float(d)/8);
-                table[pos*8+d]={std::cos(angle),std::sin(angle)};
+                table[pos*16+2*d]=std::cos(angle);
+                table[pos*16+2*d+1]=std::sin(angle);
             }
             return table;
         }();
+#if defined(_M_X64) || defined(__x86_64__)
+        if(cpu.avx2())avx_rope(qkv.data(),tokens,w,h,c,rotations.data());
+        else
+#endif
         for(int i=0;i<tokens;++i) for(int pair=0;pair<16;++pair) {
             int pos=pair<8?(i%n)/w:i%w;
             float cs,sn;
             if(cpu.packed() && pos<160){
-                auto rot=rotations[pos*8+pair%8];
-                cs=rot.cs;
-                sn=rot.sn;
+                cs=rotations[pos*16+2*(pair%8)];
+                sn=rotations[pos*16+2*(pair%8)+1];
             }else{
                 float angle=float(pos)/std::pow(10000.f,float(pair%8)/8);
                 cs=std::cos(angle);
@@ -342,7 +360,7 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
             auto heads=[&](int lane,int lanes){
                 // Pack a single head, then reuse it across all query blocks.
                 thread_local Vec scratch;
-                scratch.resize(72*n);
+                scratch.resize(80*n);
                 float* keys=scratch.data();
                 float* values=keys+32*n;
                 float* dots=values+32*n;
@@ -352,10 +370,19 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
                         std::copy_n(k,32,keys+j*32);
                         std::copy_n(k+c,32,values+j*32);
                     }
+                    int first=0;
+                    for(;first+16<=n;first+=16){
+                        {
+                            LW_SCOPE("attention.qk");
+                            avx_qk16(qbase+first*3*c+head,3*c,keys,dots,n);
+                        }
+                        avx_attention8(dots,values,output+first*c+head,n,c);
+                        avx_attention8(dots+8*n,values,output+(first+8)*c+head,n,c);
+                    }
                     // The 40x112 ladder step has 140 final tokens. Slide
                     // the last query block back inside this image, repeating
                     // at most seven queries without padding the softmax keys.
-                    for(int first=0;first<n;first+=8){
+                    for(;first<n;first+=8){
                         int i=std::min(first,n-8);
                         {
                             LW_SCOPE("attention.qk");
@@ -393,13 +420,57 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
         }
         }
     }
-    tmp.output=linear(z,name+".proj",c,c,true,std::move(tmp.output));
-    residual(x,tmp.output);
+#if defined(_M_X64) || defined(__x86_64__)
+    if(tiled){
+        // All heads are complete. The QKV storage is now dead.
+        const auto proj=name+".proj";
+        LW_SCOPE("linear",proj.c_str(),tokens,c,c);
+        avx_rec_project(z.data(),param(proj+".weight").data(),qkv.data(),tokens,c,c,c,
+                        param(proj+".bias").data());
+        residual(x,qkv);
+    }else
+#endif
+    {
+        tmp.output=linear(z,name+".proj",c,c,true,std::move(tmp.output));
+        residual(x,tmp.output);
+    }
     z=x;
     norm(z,name+".norm2",c);
     int hidden=c==256?640:1024;
 #if defined(LWOCR_STREAM_FFN) && (defined(_M_X64) || defined(__x86_64__))
     if(cpu.avx2())return feed_forward(x,z,name,c,hidden,true);
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+    if(tiled){
+        LW_SCOPE("rec.gated",name.c_str(),tokens,c,hidden);
+#ifdef LWOCR_TRACE
+        const auto paired_name=name+".mlp.w1+w3";
+#endif
+        const auto down_name=name+".mlp.w2";
+        const auto up=param(name+".mlp.w1.weight").data();
+        const auto value=param(name+".mlp.w3.weight").data();
+        const auto down=param(down_name+".weight").data();
+        // Fit both expanded strips in the old QKV allocation. Finish each
+        // strip before overwriting the corresponding normalized inputs.
+        const int strip=std::min(96,int(qkv.size()/(2*hidden))/12*12);
+        for(int first=0;first<tokens;first+=strip){
+            const int rows=std::min(strip,tokens-first);
+            float* src=z.data()+first*c;
+            {
+                LW_SCOPE("linear",paired_name.c_str(),rows,c,2*hidden);
+                avx_rec_pair_project(src,up,value,qkv.data(),rows,c,hidden);
+            }
+            {
+                LW_SCOPE("swiglu");
+                avx_swiglu(qkv.data(),qkv.data()+rows*hidden,rows*hidden);
+            }
+            {
+                LW_SCOPE("linear",down_name.c_str(),rows,hidden,c);
+                avx_rec_project(qkv.data(),down,src,rows,hidden,c,c,nullptr);
+            }
+        }
+        return residual(x,z);
+    }
 #endif
     auto& gate=tmp.gate;
     gate=linear(z,name+".mlp.w1",c,hidden,false,std::move(gate));
@@ -418,13 +489,34 @@ void Encoder::global(Vec& x,const std::string& name,int h,int w,int c,WorkerScra
     residual(x,z);
 }
 
-Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono::steady_clock::time_point* head_start,bool visual,int batch) const {
+void Encoder::ctc_rows(const Vec& features,int first,int rows,Vec& scratch) const {
+    constexpr int in=256,out=19685,padded=(out+7)&~7;
+    const auto& weights=param("decoder.fc.weight");
+    const auto& bias=param("decoder.fc.bias");
+    if(&features==&scratch || features.size()%in || first<0 || rows<=0 || rows%4 ||
+       size_t(first)+size_t(rows)>features.size()/in ||
+       !cpu.avx2() || weights.size()!=in*padded || bias.size()!=out)
+        throw std::logic_error("CTC projection dimensions");
+    LW_SCOPE("linear","decoder.fc",rows,in,out);
+    const size_t size=size_t(rows)*out;
+    if(scratch.capacity()<size)Vec{}.swap(scratch);
+    scratch.resize(size);
+    project_block(cpu,features.data()+size_t(first)*in,weights.data(),scratch.data(),
+                  rows,in,out,padded,bias.data());
+}
+
+Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,
+                     std::chrono::steady_clock::time_point* head_start,
+                     bool visual,int batch,Vec* ctc_scratch) const {
+    if(ctc_scratch && (visual || batch!=1 || !stream_ctc()))
+        throw std::invalid_argument("invalid streamed CTC request");
     if(batch!=1 && (batch!=2 || !cpu.avx2() || visual || trace))
         throw std::invalid_argument("invalid CTC micro batch");
     if(h<2||h>16||h%2||w<1||w>160||input.size()!=size_t(batch*h*w*128))
         throw std::invalid_argument("invalid stem shape");
     int c=128;
     WorkerScratch tmp;
+    if(ctc_scratch)tmp.gate.swap(*ctc_scratch);
     Vec x(input.size());
     for(int image=0;image<batch;image++)for(int i=0;i<h*w;++i)for(int j=0;j<c;++j)
         x[(image*h*w+i)*c+j]=input[(image*c+j)*h*w+i];
@@ -445,12 +537,15 @@ Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono
             if(s==1 && b==2) dump("attention");
         }
         if(s<2) {
-            x=down(x,stage+".downsample",h,w,c,s+1);
+            x=down(x,stage+".downsample",h,w,c,s+1,tmp.gate);
             h/=s+1;
             c+=128;
         }
         dump("stage"+std::to_string(s));
     }
+    // The last expansion has no readers left. Recycle it for CTC.
+    if(ctc_scratch)tmp.gate.swap(*ctc_scratch);
+    tmp=WorkerScratch{};
     if(head_start) *head_start=std::chrono::steady_clock::now();
     if(visual)return x;
     LW_SCOPE("ctc");
@@ -463,6 +558,7 @@ Vec Encoder::forward(const Vec& input,int h,int w,const Trace& trace,std::chrono
     auto head=linear(pooled,"encoder.last_stage_layer.last_conv",384,256,false);
     for(auto& v:head) v=v*std::clamp(v+3.f,0.f,6.f)/6.f;
     if(trace) trace("head",head);
+    if(ctc_scratch)return head;
     return linear(head,"decoder.fc",256,19685);
 }
 }

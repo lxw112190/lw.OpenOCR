@@ -19,6 +19,16 @@ class CheckRounding(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(self.base, self.new, 1e-5)
 
+    def test_acceptance_boundary(self):
+        self.row[3] -= 1e-6
+        self.assertEqual(compare(self.base, self.new, 1e-5, [0.5, 0.9])["regions"], 1)
+        for a, b in [(self.base, self.new), (self.new, self.base)]:
+            with self.assertRaisesRegex(ValueError, "crossed REC threshold 0.95"):
+                compare(a, b, 1e-5, [0.5, 0.95])
+        for threshold in [-1, 1.01, float("nan"), float("inf")]:
+            with self.assertRaisesRegex(ValueError, "invalid acceptance threshold"):
+                compare(self.base, self.new, 1e-5, [threshold])
+
     def test_rejections(self):
         for index, changed in enumerate([1, 2, "O CR", float("nan"), 0.901, [1, 3], []]):
             with self.subTest(index=index):

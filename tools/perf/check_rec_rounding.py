@@ -6,7 +6,12 @@ from pathlib import Path
 from statistics import median
 
 
-def compare(a, b, tolerance):
+def compare(a, b, tolerance, thresholds=()):
+    # Acceptance is inclusive. Rounding can change a decision even when
+    # both scores are within the caller's absolute error budget.
+    thresholds = tuple(thresholds)
+    if any(not 0 <= threshold <= 1 for threshold in thresholds):
+        raise ValueError("invalid acceptance threshold")
     if not math.isfinite(tolerance) or tolerance < 0:
         raise ValueError("invalid tolerance")
     if a["config"] != b["config"] or a["config"]["mode"] != "full" or a["actual"] != b["actual"]:
@@ -22,6 +27,10 @@ def compare(a, b, tolerance):
             delta = abs(x[3] - y[3])
             if not (0 <= x[3] <= 1 and 0 <= y[3] <= 1 and delta <= tolerance):
                 raise ValueError(f"{name} region {i}: REC score {x[3]} vs {y[3]}")
+            for threshold in thresholds:
+                if (x[3] >= threshold) != (y[3] >= threshold):
+                    raise ValueError(f"{name} region {i}: crossed REC threshold {threshold}: "
+                                     f"{x[3]} vs {y[3]}")
             scores.append(delta)
         ratios.append(old["p50"] / new["p50"])
     if not scores:
@@ -35,6 +44,8 @@ if __name__ == "__main__":
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--max-delta", type=float, required=True)
+    parser.add_argument("--threshold", action="append", type=float, default=[],
+                        help="reject changes in score >= threshold (repeatable)")
     args = parser.parse_args()
     print(json.dumps(compare(json.loads(args.base.read_bytes()),
-                             json.loads(args.candidate.read_bytes()), args.max_delta)))
+                             json.loads(args.candidate.read_bytes()), args.max_delta, args.threshold)))

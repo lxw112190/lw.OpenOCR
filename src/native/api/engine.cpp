@@ -185,19 +185,16 @@ int32_t LWOCR_CALL lwocr_recognize_batch(lwocr_context* ctx,const lwocr_image* i
             r->timing.det_ms=Ms(Clock::now()-start).count();
             r->items.resize(r->regions.size());
             if(ctx->rec){
+                const size_t window=ctx->rec->page_window(ctx->batch);
                 size_t first=0;
                 while(first<r->regions.size()){
                     LW_SCOPE("page.batch");
                     auto t=Clock::now();
-                    std::vector<lw::det::Patch> patches;
+                    auto patches=lw::det::crop_batch(inputs.front(),r->regions.data()+first,
+                        std::min(window,r->regions.size()-first),*ctx->det->pool);
                     std::vector<lw::rec::Crop> views;
-                    size_t bytes=0;
-                    while(first+views.size()<r->regions.size() && views.size()<size_t(ctx->batch) && bytes<32*1024*1024){
-                        LW_SCOPE("crop");
-                        patches.push_back(lw::det::crop(inputs.front(),r->regions[first+views.size()].quad));
-                        views.push_back(patches.back().view());
-                        bytes+=views.back().bytes;
-                    }
+                    views.reserve(patches.size());
+                    for(const auto& patch:patches)views.push_back(patch.view());
                     r->timing.crop_ms+=Ms(Clock::now()-t).count();
                     auto lines=ctx->rec->run(views,ctx->batch,&r->timing);
                     for(auto& line:lines)r->items[first++]=std::move(line);

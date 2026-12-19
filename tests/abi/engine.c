@@ -78,7 +78,9 @@ int main(int argc,char** argv) {
         value.struct_size=sizeof(value);
         CHECK(!lwocr_result_get(other,0,&value));
         CHECK(strcmp(item.text_utf8,value.text_utf8)==0);
-#ifdef LWOCR_FAST_FP32
+        // Only the opt-in AVX2 approximation vs scalar uses REC parity tolerance.
+        // AUTO vs explicit AVX2 across thread counts stays exact.
+#ifdef LWOCR_TEST_APPROX_REC
         if(actual==LWOCR_ISA_AVX2 && selected==LWOCR_ISA_SCALAR){
             fprintf(stderr,"Fast vs scalar score delta %.9g\n",fabsf(item.rec_score-value.rec_score));
             CHECK(fabsf(item.rec_score-value.rec_score)<=1e-5f);

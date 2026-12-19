@@ -27,6 +27,8 @@ struct Patch {
     rec::Crop view() const {return {pixels.data(),pixels.size(),size_t(w)*3,h,w,rec::Format::RGB};}
 };
 Patch crop(const rec::Crop&,const Quad&);
+std::vector<Patch> crop_batch(const rec::Crop&,const Region*,size_t count,CpuPool&,
+                              size_t budget=32*1024*1024);
 bool corners(Region&,int w,int h);
 inline int channel(const rec::Crop& a,int x,int y,int c) {
     auto p=a.data+y*a.stride;

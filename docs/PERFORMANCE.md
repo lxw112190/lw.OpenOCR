@@ -485,3 +485,270 @@ python tools/perf/check_rec_rounding.py build/cpu-1218/real/0-base.json build/cp
 $env:PYTHONPATH=(Resolve-Path build/perf-py).Path
 python tools/perf/score_receipts.py build/cpu-1218/real/0-base.json build/cpu-1218/real/0-candidate.json build/sroie
 ```
+
+## 2026-12-18 | x64 CPU REC 投影和 Attention
+
+基线 `bf452c4`（DLL SHA-256 前缀 `327c12172a1a`），候选 `69516f8cde73`。沿用上一节机器、模型及默认 Strict FP32。未开启 FMA 或近似 Softmax。双进程按页交替，分别驻留模型，第二轮互换先后。下表是两轮的每页墙钟均值，峰值工作集按进程跨轮平均。
+
+| 整图 CTC | 加快次数 | 基线 → 候选 ms | 峰值工作集 MiB |
+|---|---:|---:|---:|
+| 20 页回归集 | 31/40 | 1453.17 → 1430.47 | 398.30 → 399.23 |
+| 24 张 SROIE 收据 | 32/48 | 3337.77 → 3336.63 | 499.69 → 500.78 |
+
+8 线程回归集平均耗时下降 1.56%，两轮分别为 1444.11 → 1416.58、1462.24 → 1444.37 ms。收据两轮分别为 3587.04 → 3646.87、3088.51 → 3026.40 ms。尽管逐对速度比中位数为 1.016×，总耗时只减少 0.03%，无法确认密集页有稳定收益。没有排除慢样本。收据上未改动的 DET 平均耗时从 772.48 变为 790.41 ms。
+
+两轮分别核对回归集 283 条与收据 1503 条预测，文本、置信度和坐标一致。收据原文 CER 均为 31.82%，整行准确率均为 59.16%，匹配框平均 IoU 均为 0.830222。这里只验证本地测试集。
+
+另用单线程测单行 CTC，5 份输入各 2 轮，每轮取 3 次的中位数。10/10 对加快，平均 143.00 → 136.83 ms，减少 4.32%。商品页单线程整图 CTC 两轮一快一慢，均值 7451.84 → 7374.60 ms。8 线程整图 AR 同一页均值 1786.81 → 1775.18 ms。单页样本不足以推断总体趋势。
+
+### 实现依据
+
+- 用 `LWOCR_TRACE_FILE` 单独记录商品页和 006.ppm。后者有 95 行，基线的线程累计时间中，linear 占 line 的 57.6%，attention 占 21.7%。试验版本的 QK 从 1184 降至 983 ms，CTC 投影从 773 降至 700 ms。这些数值包含并行重叠，采集版有额外开销，不能相加作为墙钟收益。
+- REC 宽投影按 6 行交错打包输入，使用原 K×8 权重，复用 16 个输出通道，最后加偏置。每个线程复用临时数组，宽度较大时缩小条带。CTC 的 19680 个完整列直接写入最终输出，剩下 5 列走带填充的尾块。
+- QK 每次复用 6 个键计算 16 个查询，写入两组独立的 8 查询缓冲区，末尾仍按 8 查询处理。每个图像和每个头独立计算。Windows 静态 CRT 的 AVX2 最近舍入路径在同一次循环中完成平移、指数和 FP64 累加，保留逐项除法和原累加顺序。
+
+### 复测命令
+
+先保留基线 DLL，使用未创建过的输出目录。收据评分沿用上节环境。
+
+```powershell
+cmake --build build/cpu-1218 --config Release --parallel
+ctest --test-dir build/cpu-1218 -C Release --output-on-failure
+$opts='--base','build/cpu-1218/bf452c4.dll','--candidate','build/cpu-1218/Release/lw_openocr.dll','--mode','full','--threads','8','--warmup','0','--iterations','1','--rounds','2','--interleave'
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+$receipts=(Get-ChildItem build/sroie/*.ppm).FullName
+python tools/perf/run_ab.py @opts --output build/cpu-1218/rec-full $pages
+python tools/perf/run_ab.py @opts --output build/cpu-1218/rec-real $receipts
+python tools/perf/check_rec_rounding.py build/cpu-1218/rec-real/0-base.json build/cpu-1218/rec-real/0-candidate.json --max-delta 0
+python tools/perf/score_receipts.py build/cpu-1218/rec-real/0-base.json build/cpu-1218/rec-real/0-candidate.json build/sroie
+$common='--base','build/cpu-1218/bf452c4.dll','--candidate','build/cpu-1218/Release/lw_openocr.dll','--warmup','0','--rounds','2','--interleave'
+python tools/perf/run_ab.py @common --mode ctc --threads 1 --iterations 3 --output build/cpu-1218/rec-single build/line.ppm build/cpu-sparse/ratio3.ppm build/perf-input/grid-01-0.ppm build/perf-input/grid-02-0.ppm build/perf-input/grid-12-0.ppm
+python tools/perf/run_ab.py @common --mode full --threads 1 --iterations 1 --output build/cpu-1218/rec-one build/page/page.ppm
+python tools/perf/run_ab.py @common --mode full-ar --threads 8 --iterations 1 --output build/cpu-1218/rec-ar build/page/page.ppm
+```
+
+## 2026-12-19 | x64 CPU 整图裁剪与密集页调度
+
+在同一台 Ryzen 7 7735H 上，用 Windows x64 Release、Strict FP32、AUTO 选择 AVX2。基线为 `bf452c4`（DLL `327c12172a1a`），候选 DLL `bab779531a37` 包含上节的 REC 实验。官方模型、分辨率、字符表和 C ABI 均保持原样。两个独立进程常驻模型，各自先执行一次冷调用，然后每页测一次，交替先后顺序。第二轮交换进程启动和执行顺序。下文耗时均为 C ABI 整图调用墙钟时间，不含冷调用、图片文件读取、模型加载及界面显示。峰值工作集包含输入和 Python 进程，按两轮取平均。
+
+### 改动与分步验证
+
+- 在 MSVC 汇编中确认原先 6×16 投影块的累加器初始化调用两次 `memset`。改用显式向量清零，投影条带统一为 96 行，扩大打包投影的适用范围。用 AVX2 对 Q 和 K 执行二维旋转位置编码，分图重置坐标，保留 V 原值。识别头分配大词表输出前释放编码器工作区。
+- 对默认 32 行逻辑分组的多线程 CPU CTC，把可调度的裁图窗口扩大到 128 行。按尺寸分组、组内批量限制和原序回填不变。每条任务只执行一行，多个逻辑组可以共用一轮工作队列，长行先执行。单线程、AR、Vulkan、启用双行配对、显式设定小于 32 行的配置沿用原窗口。
+- 在扩大窗口前后单独用 7 张收据（001、006、002、007、012、016、021）交替测两轮，比较 `ad11541dffaf` 与 `4d2f29aa7c8f`。这一组仅改调度，仍然串行裁剪。均值 2761.19 → 2619.38 ms，下降 5.14%，13/14 对更快，峰值工作集 389.91 → 388.93 MiB。这项收益已包含在最终版本对照中，不能与最终百分比相加。
+- 最终版复用现有 CPU 线程池并行执行透视裁剪，在分配像素前按 32 MiB 预算划分窗口。每个任务写独立结果槽位，异常通过线程池传回。测试覆盖横竖框、空队列、32/128 行边界、预算恰好用尽、单行超预算、异常后复用线程池和不同图像的 RoPE 坐标隔离。
+
+### 8 线程整图 CTC
+
+| 测试集 | 基线均值 ms | 候选均值 ms | 平均耗时降幅 | 逐对速度比中位数 | 加快次数 | 进程峰值工作集 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 回归集 20 页 | 1423.81 | 1349.78 | 5.20% | 1.058× | 36/40 | 399.31 → 403.32 |
+| SROIE 24 张收据 | 2900.06 | 2561.30 | 11.68% | 1.126× | 48/48 | 500.53 → 503.77 |
+
+回归集两轮分别为 1429.42 → 1355.98、1418.20 → 1343.58 ms。收据为 2889.74 → 2548.81、2910.38 → 2573.79 ms。按各页的两轮平均值比较，44 张图均加快。回归集每页最多 32 行，不触发跨批调度。收据中 23 张超过 32 行，这 23 张平均 2946.67 → 2597.96 ms。最明显的是 74 行的 017.ppm，两轮平均 3776.12 → 3050.49 ms。
+
+| 每页墙钟均值 ms | DET | 裁剪 | 其余流程（含 REC 和调度） |
+|---|---:|---:|---:|
+| 回归集 | 733.77 → 726.11 | 24.18 → 5.13 | 665.86 → 618.54 |
+| 收据 | 696.33 → 689.90 | 46.27 → 8.49 | 2157.45 → 1862.90 |
+
+候选在两组测试中峰值工作集分别增加 4.01、3.24 MiB。请求结束后进程私有提交量分别为 181.01 → 187.81、263.91 → 269.39 MiB。线程本地打包缓冲区会复用，释放编码器中间结果不保证进程立即归还内存。
+
+两轮都检查了回归集 283 条和收据 1503 条预测。顺序、文本、坐标、检测分数与 REC 分数逐项一致。SROIE 的 1430 条标注中有 1316 条匹配，原文 CER 31.82%，整行准确率 59.16%，匹配框平均 IoU 0.830222，前后相同。该结果只说明本次数据上的输出一致性。
+
+### 4 线程补测与跟踪
+
+WinForms 默认在有足够逻辑处理器时使用 4 线程。用同一 C ABI 测商品页和 007、006、014 三张收据（16、29、95、128 行），两轮均值 3558.65 → 3324.41 ms，减少 6.58%，8/8 对更快。峰值工作集 361.08 → 363.03 MiB，268 条结果逐项一致。这里只测了四张图，没有计入 GUI 开销，不能与 8 线程全量数据直接计算线程加速比。
+
+单独用 `LWOCR_TRACE` 版本跟踪 006.ppm，将上一轮留存的 `rec2.csv` 与本轮 `dense-trace.csv` 的最后一次请求对比。前者已包含 16 查询 QK。两次跟踪来自不同时间，主要用于解释调度，不参与上表计时。
+
+| 95 行收据，8 线程 | 上轮跟踪 | 本次跟踪 |
+|---|---:|---:|
+| REC 工作队列轮数 | 3 | 1 |
+| 各轮行任务占用率 | 95.81%、94.03%、90.12% | 98.12% |
+| 各轮平均线程尾部等待之和 | 173.96 ms | 44.84 ms |
+| RoPE 线程累计时间 | 211.76 ms | 68.48 ms |
+| 本次请求累计分配量 | 1193.12 MiB | 1193.48 MiB |
+
+每轮占用率为行任务耗时之和除以该轮 REC 墙钟时间和线程数。尾部等待为各线程完成最后一行到该轮 REC 结束的间隔，先按线程平均再跨轮求和。累计分配量包含已释放的内存，不能当作峰值工作集。候选的 linear 和 attention 分别占行任务累计时间的约 56% 和 22%，仍是后续重点。
+
+### 复测
+
+基线 DLL 为此前单独保留的 `bf452c4` Release 构建。基准脚本要求每次使用新目录，SROIE 的输入与评分依赖沿用前文的本地准备步骤。
+
+```powershell
+cmake --build build/cpu-1218 --config Release --parallel
+ctest --test-dir build/cpu-1218 -C Release --output-on-failure
+cmake --build build/pair --config Release --parallel --target pair_isolation rec_tests
+ctest --test-dir build/pair -C Release -R "pair_isolation|rec_boundaries" --output-on-failure
+$opts='--base','build/cpu-1218/bf452c4.dll','--candidate','build/cpu-1218/Release/lw_openocr.dll','--mode','full','--warmup','0','--iterations','1','--rounds','2','--interleave'
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+$receipts=(Get-ChildItem build/sroie/*.ppm).FullName
+python tools/perf/run_ab.py @opts --threads 8 --output build/cpu-1218/dense-full $pages
+python tools/perf/run_ab.py @opts --threads 8 --output build/cpu-1218/dense-real $receipts
+python tools/perf/run_ab.py @opts --threads 4 --output build/cpu-1218/dense-four build/page/page.ppm build/sroie/007.ppm build/sroie/006.ppm build/sroie/014.ppm
+foreach($kind in 'dense-full','dense-real','dense-four'){
+    foreach($i in 0,1){
+        python tools/perf/check_rec_rounding.py "build/cpu-1218/$kind/$i-base.json" "build/cpu-1218/$kind/$i-candidate.json" --max-delta 0
+    }
+}
+$env:PYTHONPATH=(Resolve-Path build/perf-py).Path
+python tools/perf/score_receipts.py build/cpu-1218/dense-real/0-base.json build/cpu-1218/dense-real/0-candidate.json build/sroie
+```
+
+跟踪版沿用已配置 `/DLWOCR_TRACE=1` 的 build/trace 目录。跟踪文件为追加写入，汇总工具读取最后一个请求。
+
+```powershell
+cmake --build build/trace --config Release --parallel --target lw_openocr
+$env:LWOCR_TRACE_FILE='build/cpu-1218/dense-trace.csv'
+python tools/perf/run_ab.py --base build/cpu-1218/bf452c4.dll --candidate build/trace/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --output build/cpu-1218/dense-trace --child candidate build/page/page.ppm build/sroie/006.ppm > build/cpu-1218/dense-tracerun.json
+python tools/perf/summarize_trace.py build/cpu-1218/dense-trace.csv --threads 8
+```
+
+## 2026-12-19 | REC 宽投影与分段 CTC
+
+基线为上一节已完成跨批调度和并行裁剪的本地 DLL `bab779531a37`（`dense-prev.dll`），候选为 `ec418fb169ac`。两者均从 `bf452c4` 上的工作区构建，表中标识是 DLL SHA-256 前缀。这次只测增量，不能与上一节的降幅相加。平台为 Ryzen 7 7735H、Windows x64、MSVC Release、Strict FP32。官方模型、输入尺寸、词表和 C ABI 保持不变。
+
+### 改动和边界
+
+- AVX2 的门控和值投影共用一份打包输入。K ≥ 512 时每次处理 256 个通道，按原顺序继续累加 FP32 部分和，最后一段才加偏置。每个线程复用同一块打包缓冲区。
+- 行级并行时，至少 48 个 token 的全局块复用已结束的 QKV 存储，依次执行输出投影、分块 SwiGLU 和降维。下采样也复用已结束的扩张缓冲区。各行独立计算 Attention。
+- CPU AVX2 单行任务在没有空闲算子线程池时，按最多 48 个时间步投影完整的 19,685 类。最长 160 步时，单次需要的 logits 从 12.01 MiB 降到 3.60 MiB。这里统计有效数据大小，向量容量可能因之前的扩张层更大。工作区在同一轮队列的同一工作线程内跨行复用。
+- 跨段保留前一个类别与双精度概率累加值，仅整行结束时清理文本。双行任务、可用算子线程池的单行任务和非 AVX2 CPU 保留整行投影。AR 和 Vulkan 不使用分段 CTC。新增测试逐元素对照投影与完整词表分数，覆盖非整块尾段、宽窄行切换、重复字符与空白分隔。
+
+### 整图 C ABI 对照
+
+每轮使用两个常驻子进程，按输入交替执行，两轮交换先后顺序。每图每轮各测一次，不额外预热。时间为全部页面和轮次的算术均值，峰值工作集为两轮各自进程峰值的均值。
+
+| 线程与输入 | 基线 ms | 候选 ms | 耗时变化 | 配对加速比中位数 | 加快次数 | 峰值工作集 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 线程，回归集 20 页 | 1332.32 | 1333.20 | +0.07% | 1.003× | 21/40 | 403.15 → 400.44 |
+| 8 线程，SROIE 24 张收据 | 2540.43 | 2508.40 | −1.26% | 1.013× | 36/48 | 493.35 → 482.24 |
+| 4 线程，商品页及 007、006、014 | 3442.51 | 3349.99 | −2.69% | 1.018× | 8/8 | 363.00 → 361.56 |
+
+- 回归集两轮分别为 1318.85 → 1323.87、1345.78 → 1342.54 ms，方向不一致，按持平处理。收据为 2543.83 → 2512.66、2537.03 → 2504.14 ms，按每张图两轮平均，21/24 张更快。4 线程为 3498.68 → 3360.23、3386.35 → 3339.75 ms，仅四张图，未计入界面开销。
+- 收据中平均 DET 为 684.07 → 693.04 ms，裁剪 8.41 → 8.27 ms。整图减去两者后的剩余时间（含 REC 与调度）为 1847.95 → 1807.09 ms。进程结束时私有提交量均值为 279.63 → 266.45 MiB。4 线程组的私有提交量略增，154.11 → 154.94 MiB。
+- 每轮 283、1503、268 个预测区域均通过零容差对照，包含文字、顺序、标记、坐标和分数。首轮收据评分中，两版均匹配 1316/1430 个标注，原文 CER 31.82%、整行准确率 59.16%、匹配框平均 IoU 0.830222。预测框之间的最小 IoU 为 1，未新增或删除预测。这些结果限于本次样本。
+
+### 95 行收据的分配跟踪
+
+对比 `dense-trace.csv` 与 `wide-finaltrace.csv` 中最后一张 `006.ppm`。以下为一次请求的累计分配量，含已释放空间。各作用域有嵌套，不能相加，跟踪版耗时不纳入上表。两份跟踪中商品页和收据共 111 个预测逐项一致。
+
+| 统计范围 | 上轮 MiB | 本轮 MiB |
+|---|---:|---:|
+| 请求累计 | 1193.48 | 507.00 |
+| 95 个行任务 | 950.90 | 264.42 |
+| 编码器各阶段 | 580.30 | 163.87 |
+| 下采样 | 90.82 | 60.76 |
+| DET | 227.66 | 227.66 |
+
+行任务的分配次数从 206,415 降至 196,915，主要减少了大块临时存储。分段路径的 `ctc` 作用域只到 256 通道特征，后续 `ctc.stream` 包含词表投影和解码，不能单独用前后两版的 `ctc` 时间计算提速。C ABI 计时仍把词表投影计入 REC head，解码单列。
+
+本次 8 线程跟踪中，行任务累计 18,331.56 ms。线性层为 10,385.15 ms（56.7%），其中门控双投影和降维分别为 3,444.35、1,751.14 ms。门控前馈块含激活累计 5,678.65 ms（31.0%），Attention 为 4,060.39 ms（22.1%）。这些是跨线程累加值，不能直接当成整图时间。后续优先验证前馈层跨行权重复用，并保留逐图输出对照。
+
+### 复测
+
+沿用上一节的构建、输入与 Python 依赖。保留上一节候选为 `dense-prev.dll` 后重新编译。输出目录需为新目录。
+
+```powershell
+cmake --build build/cpu-1218 --config Release --parallel
+ctest --test-dir build/cpu-1218 -C Release --output-on-failure
+cmake --build build/pair --config Release --parallel --target pair_isolation rec_tests
+ctest --test-dir build/pair -C Release -R "pair_isolation|rec_boundaries" --output-on-failure
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+$receipts=(Get-ChildItem build/sroie/*.ppm).FullName
+python tools/perf/run_ab.py --base build/cpu-1218/dense-prev.dll --candidate build/cpu-1218/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --interleave --rounds 2 --output build/cpu-1218/wide-full $pages
+python tools/perf/run_ab.py --base build/cpu-1218/dense-prev.dll --candidate build/cpu-1218/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --interleave --rounds 2 --output build/cpu-1218/wide-real $receipts
+python tools/perf/run_ab.py --base build/cpu-1218/dense-prev.dll --candidate build/cpu-1218/Release/lw_openocr.dll --threads 4 --warmup 0 --iterations 1 --mode full --interleave --rounds 2 --output build/cpu-1218/wide-four build/page/page.ppm build/sroie/007.ppm build/sroie/006.ppm build/sroie/014.ppm
+$env:PYTHONPATH=(Resolve-Path build/perf-py).Path
+foreach($kind in 'wide-full','wide-real','wide-four'){
+ foreach($i in 0,1){
+   python tools/perf/check_rec_rounding.py "build/cpu-1218/$kind/$i-base.json" "build/cpu-1218/$kind/$i-candidate.json" --max-delta 0
+   if($LASTEXITCODE){exit 1}
+ }
+}
+python tools/perf/score_receipts.py build/cpu-1218/wide-real/0-base.json build/cpu-1218/wide-real/0-candidate.json build/sroie
+```
+
+单独构建跟踪版，使用已配置的 `build/trace`。汇总脚本只读取最后一个请求。
+
+```powershell
+cmake --build build/trace --config Release --parallel --target lw_openocr
+$env:LWOCR_TRACE_FILE='build/cpu-1218/wide-finaltrace.csv'
+python tools/perf/run_ab.py --base build/cpu-1218/dense-prev.dll --candidate build/trace/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --output build/cpu-1218/wide-finaltrace --child candidate build/page/page.ppm build/sroie/006.ppm > build/cpu-1218/wide-finaltracerun.json
+python tools/perf/summarize_trace.py build/cpu-1218/wide-finaltrace.csv --threads 8
+```
+
+## 2026-12-19 | 只加速 REC 的 AVX2 GELU 与 Attention Softmax（实验）
+
+默认构建继续使用 Strict FP32。下文候选只开启 `LWOCR_FAST_GELU` 和 `LWOCR_FAST_SOFTMAX`，保持 `LWOCR_FAST_FP32=OFF`。两项开关独立，不需要启用 DET 的 FMA。使用 MSVC 14.40 x64 Release 构建，`dumpbin /DISASM` 检查候选的 avx_rows.obj，未见 FMA 指令。未改动官方权重、字符表、输入分辨率或解码规则。改动位于 REC 公共编码器，AR 也会使用开启的算子。
+
+### 选择依据
+
+上一节 95 行跟踪中，GELU 和 Attention Softmax 的线程累计时间为 1523.6 和 2104.8 ms，合计占行任务的 19.8%。跟踪有嵌套，百分比不代表整图可节省的时间。
+
+在 001、006、page-00、002、007 五张图上，按上一节的方法用 8 线程做两轮试跑。各行是独立 A/B，均对照上一轮 DLL `ec418fb169ac`。不要跨行计算加速比。
+
+| 试验 | SHA-256 前缀 | 基线 ms | 试验 ms | 耗时变化 | 更快次数 |
+|---|---|---:|---:|---:|---:|
+| 现有同尺寸双行调度 | 54352900108b | 2273.63 | 2354.03 | +3.54% | 3/10 |
+| 单次调用处理整列 6×16 块 | 341fc2d29c6d | 2256.23 | 2295.72 | +1.75% | 4/10 |
+| 仅 GELU | f66a53a28bb3 | 2230.34 | 2123.59 | −4.79% | 10/10 |
+| GELU 与 Softmax | 4585d1ff2f2b | 2189.65 | 1984.13 | −9.39% | 10/10 |
+
+双行开关保持关闭。双行还会改变队列窗口，这次对比不能单独衡量权重复用。移除了按整列调用的试验。GELU 和 Softmax 均保留为默认关闭的实验，未修改通用数学函数。
+
+- GELU 在绝对值 [0,3) 和 [3,6) 两段分别对正态分布上尾概率做 12 次多项式插值。用 13 个第一类 Chebyshev 节点，分别在 1.5 和 4.5 附近展开，按奇偶幂并行求值。绝对值不小于 6 时上尾概率按零处理。每次处理 8 个通道，负输入直接用小尾概率。对 [-8,8) 中步长为 1/65536 的 1,048,576 个输入及分段边界附近的浮点数做了检查。与 double erfc 公式最大绝对差 3.84e-7，测试上限 6e-7。这是采样误差，未证明所有实数输入上的误差上界。
+- Softmax 保留原有实验指数多项式、超范围回退与双精度分母。通过现有乘加函数选择分离乘加或显式 FMA，避免强制开启全局 FMA。
+- 实验构建的 ABI 测试仅对 AVX2 与强制标量之间的识别分数采用已有 Fast 的 1e-5 绝对容差。文本、同 ISA 不同线程数仍须逐项一致。默认构建保留原来的零容差。整图验证额外检查分数是否跨过 0.5、0.7、0.8、0.9、0.95 五个示例阈值（大于等于即接受）。
+
+### 整图对照
+
+沿用上轮机器和输入。两轮交替执行，每图每轮各测一次，无额外预热。均值和峰值工作集按上节口径计算。各轮机器负载有波动，尤其是回归集基线已高于上轮，以下只比较同轮、同图的两个进程。
+
+| 线程与输入 | 基线 ms | 实验 ms | 耗时变化 | 配对加速比中位数 | 加快次数 | 峰值工作集 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 线程，回归集 20 页 | 1837.09 | 1716.77 | −6.55% | 1.068× | 38/40 | 401.55 → 401.39 |
+| 8 线程，SROIE 24 张收据 | 3787.38 | 3400.92 | −10.20% | 1.116× | 46/48 | 481.36 → 481.18 |
+| 4 线程，商品页及 007、006、014 | 5810.35 | 5203.93 | −10.44% | 1.121× | 8/8 | 361.85 → 361.58 |
+
+4 线程只测四张图，两轮为 5824.30 → 5229.95、5796.40 → 5177.92 ms。每轮 268 个预测区域最大 REC 分差为 3.34e-6，文字、检测结果与阈值决策均未变化。这组图片与 8 线程测试集不同，未纳入 WinForms 界面开销。
+
+回归集两轮均值分别为 1834.74 → 1678.45 和 1839.45 → 1755.09 ms。收据分别为 4362.38 → 3909.83 和 3212.38 → 2892.02 ms。两轮收据绝对耗时相差较大，同轮降幅分别为 10.37% 和 9.97%。按每张图两轮均值比较，回归集 18/20、收据 23/24 更快。
+
+扣除 DET 和裁剪后，回归集每页剩余时间从 865.51 降至 755.31 ms，收据从 2815.73 降至 2440.50 ms。这部分包含 REC 和调度。收据进程结束时的私有提交量从 264.80 增至 265.96 MiB，峰值工作集变化很小。
+
+回归集每轮 283 个区域最大 REC 分差 9.18e-6，收据每轮 1503 个区域最大分差 7.33e-6。文字、顺序、标记、检测框和检测分数逐项相同，示例阈值没有跨越。首轮 SROIE 评分均匹配 1316/1430 个标注，原文 CER 31.82%、整行准确率 59.16%、匹配框平均 IoU 0.830222。两版预测框之间最小 IoU 为 1。回归集含样例变形和重复文本，不能视作 20 张独立标注图。仍需更多中文长行、业务阈值和其他处理器验证，暂不更改默认选项。
+
+### 验证范围
+
+- 组合实验 `build/gelu` 的 Release CTest 13/13 通过，含 CTC、AR、参考对照和 ABI。Python 舍入检查脚本单测 3/3 通过。
+- 默认 `build/cpu-1218` 重建后 rec_boundaries、abi_rec、abi_layout_errors 通过 3/3。对照 `ec418fb169ac`，商品页、page-11 和 006 的 127 个预测区域通过零容差检查。该测试只验证输出。
+- 另建 `build/gelu-fma`，同时开启 `LWOCR_FAST_FP32`、`LWOCR_FAST_GELU`、`LWOCR_FAST_SOFTMAX` 和 `LWOCR_STREAM_FFN`，rec_boundaries 与 abi_rec 通过 2/2。没有用此配置报告速度。
+
+### 复测命令
+
+使用上一节保留的候选 DLL 作为基线。下列目录须为新目录。输入、Python 评分依赖与上文相同。`--diagnose-rounding` 负责保存存在浮点差异的两份报告，独立脚本再对每轮的全部结果执行验收。
+
+```powershell
+cmake -S . -B build/gelu -G "Visual Studio 17 2022" -A x64 -DLWOCR_FAST_GELU=ON -DLWOCR_FAST_SOFTMAX=ON -DLWOCR_FAST_FP32=OFF
+cmake --build build/gelu --config Release --parallel
+ctest --test-dir build/gelu -C Release --output-on-failure
+python tools/perf/test_rec_rounding.py -v
+$pages=(Get-ChildItem build/perf-input/page-*.ppm).FullName
+$receipts=(Get-ChildItem build/sroie/*.ppm).FullName
+python tools/perf/run_ab.py --base build/cpu-1218/wide-prev.dll --candidate build/gelu/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --diagnose-rounding --interleave --rounds 2 --output build/cpu-1218/combo-full $pages
+if($LASTEXITCODE){exit 1}
+python tools/perf/run_ab.py --base build/cpu-1218/wide-prev.dll --candidate build/gelu/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --diagnose-rounding --interleave --rounds 2 --output build/cpu-1218/combo-real $receipts
+if($LASTEXITCODE){exit 1}
+python tools/perf/run_ab.py --base build/cpu-1218/wide-prev.dll --candidate build/gelu/Release/lw_openocr.dll --threads 4 --warmup 0 --iterations 1 --mode full --diagnose-rounding --interleave --rounds 2 --output build/cpu-1218/combo-four build/page/page.ppm build/sroie/007.ppm build/sroie/006.ppm build/sroie/014.ppm
+if($LASTEXITCODE){exit 1}
+$env:PYTHONPATH=(Resolve-Path build/perf-py).Path
+foreach($kind in 'combo-full','combo-real','combo-four'){
+ foreach($i in 0,1){
+   python tools/perf/check_rec_rounding.py "build/cpu-1218/$kind/$i-base.json" "build/cpu-1218/$kind/$i-candidate.json" --max-delta 1e-5 --threshold 0.5 --threshold 0.7 --threshold 0.8 --threshold 0.9 --threshold 0.95
+   if($LASTEXITCODE){exit 1}
+ }
+}
+python tools/perf/score_receipts.py build/cpu-1218/combo-real/0-base.json build/cpu-1218/combo-real/0-candidate.json build/sroie
+```

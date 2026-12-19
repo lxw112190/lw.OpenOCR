@@ -21,11 +21,17 @@ class Encoder {
 #endif
     void local(Vec&, const std::string&,int,int,int,WorkerScratch&) const;
     void global(Vec&, const std::string&,int,int,int,WorkerScratch&) const;
-    Vec down(const Vec&,const std::string&,int,int,int,int) const;
+    Vec down(const Vec&,const std::string&,int,int,int,int,Vec&) const;
 public:
     struct Generation { std::vector<size_t> ids; Vec probabilities; };
     Generation generate(const Vec& memory) const;
     explicit Encoder(const Weights&,CpuPolicy policy={},CpuPool* scheduler=nullptr);
-    Vec forward(const Vec& stem_nchw,int h,int w,const Trace& trace={},std::chrono::steady_clock::time_point* head_start=nullptr,bool visual=false,int batch=1) const;
+    // A caller supplying CTC scratch gets the compact 256-channel features
+    // and projects them in pieces. Reference callers still get all logits.
+    Vec forward(const Vec& stem_nchw,int h,int w,const Trace& trace={},
+                std::chrono::steady_clock::time_point* head_start=nullptr,
+                bool visual=false,int batch=1,Vec* ctc_scratch=nullptr) const;
+    bool stream_ctc() const {return cpu.avx2() && (!pool || !pool->available());}
+    void ctc_rows(const Vec& features,int first,int rows,Vec& scratch) const;
 };
 }

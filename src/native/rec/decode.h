@@ -8,6 +8,18 @@ struct Result {
     std::string text;
     float score = 0;
 };
+// One state per line. Keep both the previous class and the ordered
+// probability sum across projection strips.
+class CtcDecoder {
+    const std::vector<std::string>& chars;
+    size_t prev=0;
+    std::vector<size_t> ids;
+    double sum=0;
+public:
+    explicit CtcDecoder(const std::vector<std::string>& dictionary):chars(dictionary){}
+    void append(const float* data,size_t size);
+    Result finish() &&;
+};
 Result decode(const Vec& logits,const std::vector<std::string>& dictionary);
 class Recognizer {
     std::vector<std::string> characters;
@@ -32,6 +44,12 @@ public:
             stem=std::make_unique<PreparedStem>(model.weights,cpu);
             encoder=std::make_unique<Encoder>(model.weights,cpu,pool.get());
         }
+    }
+    // Queue up to four logical batches to avoid barriers on dense CPU pages.
+    // plan() still limits each shape group to the configured batch size.
+    size_t page_window(size_t batch) const {
+        return !graph && !ar && !pairs && pool->size()>1 && batch>=32 && batch<128
+            ? 128 : batch;
     }
     const Weights& weights() const{return gpu_weights.value();}
     gpu::Graph* graph=nullptr;
