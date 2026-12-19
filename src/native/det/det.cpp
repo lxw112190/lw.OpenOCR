@@ -344,9 +344,13 @@ struct Net {
         if(direct && wide && n==oc && n%16==0 && ic*n>=131072){
             auto dst=out.a.data()+begin*tile*n;
             int count=(end-begin)*tile;
+#ifdef LWOCR_DET_FLAT_RUNS
+            rec::avx_det_slice(x.a.data()+begin*tile*ic,pack.data(),dst,count,ic,ic,0,n,filter.sparse);
+#else
             auto project=filter.sparse
                 ?rec::avx_det_project:rec::avx_project_slice;
             project(x.a.data()+begin*tile*ic,pack.data(),dst,count,ic,ic,0,n);
+#endif
             if(norm)rec::avx_bn(dst,norm->mean,norm->scale,norm->bias,count,oc,norm->relu);
             return;
         }
@@ -598,10 +602,16 @@ struct Net {
             ranges(input.n*input.n,[&](int begin,int end){
                 // The initial downsampled slice has no ReLU. Later
                 // residual blocks start with the activated stage output.
+#ifdef LWOCR_DET_FLAT_RUNS
+                const bool sparse=filter.sparse && input.c%8==0 && (offset || input.c==1024);
+                rec::avx_det_slice(input.a.data()+begin*input.c,filter.values.data(),
+                    out.a.data()+begin*out.c,end-begin,input.c,filter.ic,offset,out.c,sparse);
+#else
                 auto project=filter.sparse && input.c%8==0 && (offset || input.c==1024)
                     ?rec::avx_det_project:rec::avx_project_slice;
                 project(input.a.data()+begin*input.c,filter.values.data(),
                     out.a.data()+begin*out.c,end-begin,input.c,filter.ic,offset,out.c);
+#endif
             });
             offset+=input.c;
         };

@@ -64,6 +64,29 @@ static bool check_rec_projection(){
     return true;
 }
 
+static bool check_det_runs(){
+#if defined(LWOCR_DET_FLAT_RUNS) && (defined(_M_X64) || defined(__x86_64__))
+    if(!lw::auto_cpu().avx2())return true;
+    constexpr int n=32,c=144,k=c+16;
+    Vec weights(n*k);
+    for(int j=0;j<n*k;j++)weights[j]=float(j%31-15)/17;
+    for(bool sparse:{false,true})for(int offset:{0,16})
+    for(int rows:{6,12,13,18,19,35,36,37,97,130}){
+        Vec x(rows*c),ref(rows*n,0.125f);
+        for(int i=0;i<rows;i++){
+            for(int j=0;j<c;j++)if(!sparse || j%4==0)x[i*c+j]=float(j%11)/7;
+            if(i==17 || i==rows-1)x[i*c+c-1]=0.75f;
+            if(i==52 || i==6)ref[i*n+n-1]=-3.f;
+        }
+        Vec actual=ref;
+        avx_project_slice(x.data(),weights.data(),ref.data(),rows,c,k,offset,n);
+        avx_det_slice(x.data(),weights.data(),actual.data(),rows,c,k,offset,n,sparse);
+        if(actual!=ref)return false;
+    }
+#endif
+    return true;
+}
+
 static bool check_sparse_projection(){
 #if defined(_M_X64) || defined(__x86_64__)
     if(!lw::auto_cpu().avx2())return true;
@@ -413,7 +436,7 @@ static bool check_pool() {
 
 int main(int argc,char** argv) {
     if(argc==2 && std::string(argv[1])=="--exhaustive-exp")return exhaustive_exp();
-    if(argc==1 && (!check_gelu() || !check_exp_paths() || !check_avx_blocks() || !check_sparse_projection() ||
+    if(argc==1 && (!check_gelu() || !check_exp_paths() || !check_avx_blocks() || !check_det_runs() || !check_sparse_projection() ||
                    !check_rec_projection() || !check_rope() || !check_attention() || !check_crop_batch() || !check_pool()))return 23;
     uint8_t pixels[64]={255,0,0,255,0,0,0,0,255,0,0,255,0,0};
     Crop c{pixels,14,8,2,2,Format::RGB};

@@ -1,5 +1,6 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
+#include <cstring>
 #include "../core/profile.h"
 #include <cmath>
 #include <algorithm>
@@ -642,6 +643,38 @@ void avx_project_slice(const float* x,const float* weights,float* dst,
                        int rows,int channels,int full_k,int offset,int n){
     project<false>(x,weights,dst,rows,channels,full_k,offset,n,n);
 }
+#ifdef LWOCR_DET_FLAT_RUNS
+// Long constant regions occur in square DET padding. Compare both the
+// source and the previous channel slices before writing any partial sums.
+void avx_det_slice(const float* x,const float* weights,float* dst,int rows,
+                   int channels,int full_k,int offset,int n,bool sparse){
+    auto run=sparse?avx_det_project:avx_project_slice;
+    auto compute=[&](int first,int count){
+        run(x+first*channels,weights,dst+first*n,count,channels,full_k,offset,n);
+    };
+    auto flat=[&](int i){
+        auto src=x+i*channels;
+        auto out=dst+i*n;
+        return !std::memcmp(src,src+channels,6*channels*sizeof(float)) &&
+            (!offset || !std::memcmp(out,out+n,6*n*sizeof(float)));
+    };
+    int first=0;
+    for(int i=0;i+12<rows;){
+        if(!flat(i)){i+=6;continue;}
+        int end=i+6;
+        while(end+6<rows && flat(end))end+=6;
+        if(end-i>=12){
+            compute(first,i+6-first);
+            for(int j=i+6;j<end;j++)
+                std::copy_n(dst+i*n,n,dst+j*n);
+            first=end;
+        }
+        i=end;
+    }
+    if(first<rows)compute(first,rows-first);
+}
+
+#endif
 #ifdef LWOCR_DET_BLOCKED
 void avx_project_panel(const float* x,const float* weights,float* dst,
                        int rows,int channels,int full_k,int offset,int n,int columns){

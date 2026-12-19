@@ -752,3 +752,48 @@ foreach($kind in 'combo-full','combo-real','combo-four'){
 }
 python tools/perf/score_receipts.py build/cpu-1218/combo-real/0-base.json build/cpu-1218/combo-real/0-candidate.json build/sroie
 ```
+
+## 2026-12-19 | DET 连续相同区域复用实验
+
+基线为 697cd56 的 Strict FP32 DLL（4fe064ea5388）。先试了稀疏掩码预判和归一化融合，五图 DET 均值从 680.13 增至 685.55 ms，已撤回。第二个候选（73121bc2778a）仅在线程负责的空间区间内复用相同投影，输入及先前通道部分和必须逐字节相同。首编遇到 avx_project_slice 声明顺序问题，调整定义位置后通过。实验最终放在 LWOCR_DET_FLAT_RUNS 下，默认 OFF。
+
+| 8 线程，两轮交替 | 基线 ms | 实验 ms | 更快次数 | 峰值工作集 MiB |
+|---|---:|---:|---:|---:|
+| 五图仅 DET | 680.06 | 660.54 | 8/10 | 273.71 → 273.59 |
+| 混合八图整图 | 2049.30 | 2054.62 | 7/16 | 375.88 → 375.84 |
+| 长票据六图整图 | 3686.45 | 3722.58 | 0/12 | 392.39 → 392.46 |
+
+混合组和长票据组 DET 阶段均值分别从 726.10 降至 710.78、758.30 降至 730.81 ms。整图分别慢 0.26% 和 0.98%，不启用。两轮各 302、481 个区域通过 check_rec_rounding.py --max-delta 0。两组有重叠。下一步优先复测 REC 激活加速在更多真实中文页上的表现。
+
+构建与验证使用 cmake --build build/cpu-1218 --config Release --parallel 和 ctest --test-dir build/cpu-1218 -C Release --output-on-failure。实验候选通过 13/13。加开关后 ON、OFF 分别重建 lw_openocr 和 rec_tests，rec_boundaries 与 abi_rec 均通过 2/2，最后恢复 OFF。未跑远端 CI。
+
+复测使用上节同机脚本，先保留基线 strict697.dll，再配置 -DLWOCR_DET_FLAT_RUNS=ON 并重建。以下输出目录需为空且未创建。
+
+```powershell
+python tools/perf/run_ab.py --base build/cpu-1218/strict697.dll --candidate build/cpu-1218/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 2 --mode det --interleave --rounds 2 --output build/cpu-1218/det-flat build/sroie/001.ppm build/sroie/006.ppm build/perf-input/page-00.ppm build/sroie/002.ppm build/sroie/007.ppm
+python tools/perf/run_ab.py --base build/cpu-1218/strict697.dll --candidate build/cpu-1218/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --interleave --rounds 2 --output build/cpu-1218/det-final build/sroie/001.ppm build/sroie/006.ppm build/perf-input/page-00.ppm build/sroie/002.ppm build/sroie/007.ppm build/perf-input/page-01.ppm build/perf-input/page-11.ppm build/perf-input/page-19.ppm
+python tools/perf/run_ab.py --base build/cpu-1218/strict697.dll --candidate build/cpu-1218/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --interleave --rounds 2 --output build/cpu-1218/det-long build/sroie/011.ppm build/sroie/009.ppm build/sroie/017.ppm build/sroie/014.ppm build/sroie/006.ppm build/sroie/021.ppm
+```
+
+## 2026-12-19 | 中英混排 REC 实验复测
+
+- 在 697cd56 上以 DET_FLAT_RUNS 关闭的 Strict DLL（6f4f33f95031）为基线。AVX2 查询 8×8 转置在五图两轮中从 2259.40 变为 2316.48 ms，仅 3/10 更快，已撤回。恢复后重新编译 build/cpu-1218 的 Release lw_openocr 和 rec_tests，ctest -R "rec_boundaries|abi_rec" 通过 2/2。
+- 使用既有实验 DLL 4585d1ff2f2b（仅 FAST_GELU 和 FAST_SOFTMAX），8 线程整图交替两轮。按标注行数排序，从 lw-generated-ocr 的 100 张中等距抽 12 张合成图。24/24 对更快，均值 1333.00 → 1202.91 ms，耗时下降 9.76%。峰值工作集 400.77 → 400.25 MiB，结束时私有提交量 183.99 → 185.61 MiB。
+- 两轮各 116 个预测框的文字、检测、顺序一致，最大 REC 分差 9.36e-6，通过 1e-5 和五档阈值检查。按页逐字匹配并保留重复次数，均命中 54/74 标注行，不验证顺序与坐标。原始标注为旋转后画布的轴对齐外接框，score_receipts.py 在 IoU ≥ 0.5 下仅匹配 14/74，原文 CER 187.51% 包含大量未匹配框的插入与删除，不能据此推断单行识别准确率。
+- 尚未验证独立人工标注中文票据或远端 CI。下一步重点检查分行与旋转标注匹配，默认保持严格模式。
+
+```powershell
+python tools/perf/prepare_mixed.py E:/My-Code/PPOCR/lw.PPOCR.C/build-local-data/lw-generated-ocr build/mixed12
+if($LASTEXITCODE){exit 1}
+$pages=(Get-ChildItem build/mixed12/*.ppm).FullName
+python tools/perf/run_ab.py --base build/cpu-1218/qbase.dll --candidate build/gelu/Release/lw_openocr.dll --threads 8 --warmup 0 --iterations 1 --mode full --diagnose-rounding --interleave --rounds 2 --output build/cpu-1218/mixed-ab $pages > build/cpu-1218/mixed-ab.log
+if($LASTEXITCODE){exit 1}
+$env:PYTHONPATH=(Resolve-Path build/perf-py).Path
+python tools/perf/score_receipts.py build/cpu-1218/mixed-ab/0-base.json build/cpu-1218/mixed-ab/0-candidate.json build/mixed12 > build/cpu-1218/mixed-score.json
+if($LASTEXITCODE){exit 1}
+Get-Content build/cpu-1218/mixed-score.json -Tail 46
+foreach($i in 0,1){
+python tools/perf/check_rec_rounding.py "build/cpu-1218/mixed-ab/$i-base.json" "build/cpu-1218/mixed-ab/$i-candidate.json" --max-delta 1e-5 --threshold 0.5 --threshold 0.7 --threshold 0.8 --threshold 0.9 --threshold 0.95
+}
+python tools/perf/prepare_mixed.py build/mixed12 --report build/cpu-1218/mixed-ab/0-candidate.json
+```
