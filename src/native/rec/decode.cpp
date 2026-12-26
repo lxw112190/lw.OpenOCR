@@ -152,10 +152,10 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
         Vec logits;
         const bool stream=!graph && !ar && group.count==1 && encoder->stream_ctc();
         Clock::duration projected{};
-        Encoder::Generation generated;
+        Encoder::Generation generated[2];
 #ifdef LWOCR_ENABLE_VULKAN
         if(graph){
-            logits=graph->recognize(input,group.h,group.w,ar?&generated:nullptr,
+            logits=graph->recognize(input,group.h,group.w,ar?generated:nullptr,
                                     group.count==2?&second:nullptr);
             t2=Clock::now(); // GPU timing covers encoder and head together.
         }else
@@ -168,20 +168,23 @@ std::vector<Result> Recognizer::run(const std::vector<Crop>& images,size_t batch
                 x.insert(x.end(),y.begin(),y.end());
             }
             logits=encoder->forward(x,group.h/4,group.w/4,{},&t2,ar,group.count,stream?&workspace:nullptr);
-            if(ar){LW_SCOPE("ar");generated=encoder->generate(logits);}
+            if(ar){LW_SCOPE("ar");generated[0]=encoder->generate(logits);}
         }
         auto t3=Clock::now();
         LW_SCOPE(stream?"ctc.stream":"decode");
         if(ar){
-            double sum=0;
-            size_t count=0;
-            while(count<generated.ids.size() && generated.ids[count]!=0){
-                sum+=generated.probabilities[count];
-                ++count;
+            for(int line=0;line<group.count;++line){
+                auto& seq=generated[line];
+                double sum=0;
+                size_t count=0;
+                while(count<seq.ids.size() && seq.ids[count]!=0){
+                    sum+=seq.probabilities[count];
+                    ++count;
+                }
+                seq.ids.resize(count);
+                float score=count?float(sum/count):0.f;
+                results[line?group.second:i]={clean(std::move(seq.ids),characters,score),score};
             }
-            generated.ids.resize(count);
-            float score=count?float(sum/count):0.f;
-            results[i]={clean(std::move(generated.ids),characters,score),score};
         }else if(graph){
             // GPU returns one (class, probability) per timestep. Blank separates repeats.
             const size_t length=logits.size()/group.count;

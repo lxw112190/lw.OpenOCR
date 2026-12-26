@@ -10,7 +10,9 @@ public:
     ~Graph();
     const Device& device() const;
     V detect(const V& input,U h,U w);
+    V detectPacked(const std::vector<U>& input,U h,U w,const rec::Crop& img);
     bool canPair(U h,U w) const;
+    // If non-null, ar points to one generation per input line.
     V recognize(const V& chw,U height,U width,rec::Encoder::Generation* ar,const V* second);
 };
 }

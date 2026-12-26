@@ -1,0 +1,37 @@
+#version 450
+// Packed RGB/BGR/gray, with no host row padding. Header contains x/y
+// (start,weight offset,count) triples followed by 256 RGB normalization bit patterns and Q22 weights.
+layout(binding=0,std430) buffer Heap {uint a[];};
+layout(push_constant) uniform Params {uint p[32];};
+layout(local_size_x=128) in;
+uint component(uint base,uint pos){
+    return (a[base+pos/4]>>(8*(pos%4)))&255u;
+}
+uvec3 pixel(uint base,uint pos){
+    uint offset=pos*p[5];
+    uint v=component(base,offset);
+    if(p[5]==1)return uvec3(v);
+    uvec3 rgb=uvec3(v,component(base,offset+1),component(base,offset+2));
+    return p[6]==0?rgb:rgb.bgr;
+}
+// At most 16 taps sum to 2^22 +/- 8. The byte products plus
+// rounding bias fit in uint32. Round each pass separately.
+uvec3 horizontal(uint row,uint tx){
+    uint pos=row*p[4]+a[tx],weights=p[0]+a[tx+1];
+    uvec3 sum=uvec3(1u<<21);
+    for(uint i=0;i<a[tx+2];i++)sum+=pixel(p[7],pos+i)*a[weights+i];
+    return sum>>22;
+}
+void main(){
+    uint i=gl_GlobalInvocationID.x,x=i%1600,y=i/1600,dst=p[1]+3*i;
+    if(x>=p[2] || y>=p[3]){
+        a[dst]=0;a[dst+1]=0;a[dst+2]=0;
+        return;
+    }
+    uint tx=p[0]+3*x,ty=p[0]+3*(p[2]+y),lut=p[0]+3*(p[2]+p[3]);
+    uint weights=p[0]+a[ty+1];
+    uvec3 sum=uvec3(1u<<21);
+    for(uint j=0;j<a[ty+2];j++)sum+=horizontal(a[ty]+j,tx)*a[weights+j];
+    uvec3 rgb=sum>>22;
+    for(uint j=0;j<3;j++)a[dst+j]=a[lut+3*rgb[j]+j];
+}

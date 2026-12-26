@@ -1,5 +1,5 @@
 #version 450
-// 32 queries x 32 keys (or values). QKV are interleaved per token.
+// 32 queries x 32 keys (or values). QKV storage is [line, Q/K/V, head, token, 32].
 // Grid width is always divisible by four, including the 40x112 input.
 layout(binding=0,std430) buffer Heap {vec4 a[];};
 layout(push_constant) uniform Params {uint p[32];};
@@ -12,19 +12,20 @@ void main(){
     uint col=gl_WorkGroupID.x*32,start=p[6]+first;
     uint x=gl_LocalInvocationID.x,y=gl_LocalInvocationID.y;
     uint buf=p[1]/4+(plane*rows+first)*(n/4);
-    uint q=p[0]/4+line*n*3*c+head*8;
+    uint q=p[0]/4+line*n*3*c+head*n*8;
     vec4 sums[4];
     for(uint j=0;j<4;j++)sums[j]=vec4(0);
     if(p[7]==0){
         for(uint j=0;j<4;j++){
             uint r=y+8*j;
-            left[r][x]=first+r<rows?a[q+(start+r)*3*c+x]:vec4(0);
-            right[r][x]=col+r<n?a[q+(col+r)*3*c+c+x]:vec4(0);
+            left[r][x]=first+r<rows?a[q+(start+r)*8+x]:vec4(0);
+            // Group four consecutive keys into separate banks for the dot products.
+            right[(r%4)*8+x][r/4]=col+r<n?a[q+(col+r)*8+n*c+x]:vec4(0);
         }
         barrier();
         for(uint d=0;d<8;d++){
             vec4 keys[4];
-            for(uint k=0;k<4;k++)keys[k]=right[4*x+k][d];
+            for(uint k=0;k<4;k++)keys[k]=right[k*8+d][x];
             for(uint j=0;j<4;j++){
                 vec4 v=left[y+8*j][d];
                 for(uint k=0;k<4;k++)sums[j][k]+=dot(v,keys[k]);
@@ -39,7 +40,7 @@ void main(){
             for(uint j=0;j<4;j++){
                 uint r=y+8*j;
                 left[r][x]=first+r<rows && k+4*x<n?a[buf+r*(n/4)+k/4+x]:vec4(0);
-                right[r][x]=k+r<n?a[q+(k+r)*3*c+2*c+x]:vec4(0);
+                right[r][x]=k+r<n?a[q+(k+r)*8+2*n*c+x]:vec4(0);
             }
             barrier();
             for(uint d=0;d<8;d++){

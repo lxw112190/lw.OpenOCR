@@ -2,6 +2,8 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include "shaders.inc"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -63,7 +65,7 @@ std::vector<Physical> list(VkInstance vk){
     }
     return out;
 }
-constexpr U staging=8*1024*1024;
+constexpr U staging=Device::stagingWords;
 struct Buffer {VkBuffer handle{}; VkDeviceMemory memory{};};
 }
 std::vector<Adapter> enumerate(){
@@ -87,10 +89,20 @@ struct Device::State {
     VkPipeline pipelines[Count]{};
     Buffer data,host;
     void* mapped{};
+    // Optional diagnostics only. Queue timestamps include inter-dispatch
+    // barriers. They are never used for application timing or scheduling.
+    VkQueryPool queries{};
+    float tick=0;
+    uint64_t mask=0;
+    static constexpr U maxOps=1024;
+    const char* kernelNames[Count]{};
+    struct Sample {U kernel,p3,p4,p5,p6;};
+    std::vector<Sample> samples;
     bool lost=false;
     ~State(){
         if(!dev)return;
         vkDeviceWaitIdle(dev);
+        if(queries)vkDestroyQueryPool(dev,queries,nullptr);
         if(mapped)vkUnmapMemory(dev,host.memory);
         vkDestroyCommandPool(dev,pool,nullptr);
         vkDestroyFence(dev,fence,nullptr);
@@ -139,6 +151,11 @@ struct Device::State {
         ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
         ci.stage.module=mod;
         ci.stage.pName="main";
+        // Compile the one- and two-line AR loops from a single shader.
+        const U lines=k==VectorPair?2u:1u;
+        const VkSpecializationMapEntry entry{0,0,sizeof(lines)};
+        const VkSpecializationInfo spec{1,&entry,sizeof(lines),&lines};
+        if(k==Vector || k==VectorPair)ci.stage.pSpecializationInfo=&spec;
         auto r=vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,&ci,nullptr,&pipelines[k]);
         vkDestroyShaderModule(dev,mod,nullptr);
         check(r,"compute pipeline");
@@ -159,6 +176,18 @@ struct Device::State {
         VK(vkQueueSubmit(queue,1,&info,fence));
         VK(vkWaitForFences(dev,1,&fence,VK_TRUE,UINT64_MAX));
         lost=false;
+        if(!samples.empty()){
+            std::vector<uint64_t> stamps(samples.size()+1);
+            VK(vkGetQueryPoolResults(dev,queries,0,U(stamps.size()),stamps.size()*sizeof(uint64_t),
+                                     stamps.data(),sizeof(uint64_t),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));
+            for(size_t i=0;i<samples.size();i++){
+                auto& t=samples[i];
+                double ms=double((stamps[i+1]-stamps[i])&mask)*tick/1e6;
+                std::fprintf(stderr,"LWOCR_VK %s %u %u %u %u %.6f\n",
+                             kernelNames[t.kernel],t.p3,t.p4,t.p5,t.p6,ms);
+            }
+            samples.clear();
+        }
     }
 };
 
@@ -183,6 +212,25 @@ Device::Device(int index,U floats):state(std::make_unique<State>()),capacity(flo
     info.pQueueCreateInfos=&queue;
     VK(vkCreateDevice(p->gpu,&info,nullptr,&s.dev));
     vkGetDeviceQueue(s.dev,p->family,0,&s.queue);
+    const char* profile=std::getenv("LWOCR_VULKAN_PROFILE");
+    if(profile && std::strcmp(profile,"1")==0){
+        U count=0;
+        vkGetPhysicalDeviceQueueFamilyProperties(p->gpu,&count,nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(p->gpu,&count,families.data());
+        U bits=families[p->family].timestampValidBits;
+        if(bits){
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(p->gpu,&props);
+            s.tick=props.limits.timestampPeriod;
+            s.mask=UINT64_MAX>>(64-bits);
+            VkQueryPoolCreateInfo pool{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            pool.queryType=VK_QUERY_TYPE_TIMESTAMP;
+            pool.queryCount=State::maxOps+1;
+            VK(vkCreateQueryPool(s.dev,&pool,nullptr,&s.queries));
+            s.samples.reserve(State::maxOps);
+        }
+    }
     s.buffer(s.data,p->gpu,4ull*floats,false);
     s.buffer(s.host,p->gpu,4ull*staging,true);
     VK(vkMapMemory(s.dev,s.host.memory,0,VK_WHOLE_SIZE,0,&s.mapped));
@@ -224,9 +272,11 @@ Device::Device(int index,U floats):state(std::make_unique<State>()),capacity(flo
     VK(vkAllocateCommandBuffers(s.dev,&ca,&s.cmd));
     VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VK(vkCreateFence(s.dev,&fc,nullptr,&s.fence));
-#define CREATE(name) s.pipeline(name,code##name,sizeof(code##name))
+#define CREATE(name) do { s.kernelNames[name]=#name; s.pipeline(name,code##name,sizeof(code##name)); } while(false)
     CREATE(Gemm); CREATE(Point); CREATE(Spatial); CREATE(Attention); CREATE(Normalize); CREATE(Vector);
-    CREATE(Tile); CREATE(Softmax); CREATE(Top); CREATE(Wide); CREATE(Narrow); CREATE(Compact); CREATE(Depthwise);
+    s.kernelNames[VectorPair]="VectorPair";
+    s.pipeline(VectorPair,codeVector,sizeof(codeVector));
+    CREATE(Tile); CREATE(Softmax); CREATE(Top); CREATE(Wide); CREATE(Narrow); CREATE(Compact); CREATE(Depthwise); CREATE(Resize); CREATE(Qkv);
 #undef CREATE
 }
 Device::~Device()=default;
@@ -234,6 +284,7 @@ Device::~Device()=default;
 void Device::begin(){
     auto& s=*state;
     if(s.lost)throw Error("Vulkan submission failed, recreate engine");
+    s.samples.clear();
     VK(vkResetCommandBuffer(s.cmd,0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -243,13 +294,23 @@ void Device::begin(){
               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT);
 }
 // Stage one image in the same submission as its compute and readback.
-void Device::beginInput(U dst,const V& values){
-    if(values.size()>staging || dst>capacity || values.size()>capacity-dst)
+void Device::beginInput(U dst,const void* data,size_t words,Rows rows){
+    if(rows.height && (!rows.data || !rows.bytes || rows.stride<rows.bytes ||
+                       rows.height>4ull*staging/rows.bytes))throw Error("invalid input rows");
+    size_t total=words+rows.words();
+    if(words>staging || total>staging || dst>capacity || total>capacity-dst)
         throw Error("input exceeds GPU buffer");
     begin();
     auto& s=*state;
-    VkBufferCopy region{0,4ull*dst,4ull*values.size()};
-    std::memcpy(s.mapped,values.data(),size_t(region.size));
+    VkBufferCopy region{0,4ull*dst,4ull*total};
+    std::memcpy(s.mapped,data,words*4);
+    if(rows.height){
+        auto* pixels=static_cast<uint8_t*>(s.mapped)+words*4;
+        if(rows.stride==rows.bytes)std::memcpy(pixels,rows.data,rows.bytes*rows.height);
+        else for(size_t y=0;y<rows.height;y++)
+            std::memcpy(pixels+y*rows.bytes,rows.data+y*rows.stride,rows.bytes);
+        std::memset(pixels+rows.bytes*rows.height,0,rows.words()*4-rows.bytes*rows.height);
+    }
     vkCmdCopyBuffer(s.cmd,s.host.handle,s.data.handle,1,&region);
     s.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
@@ -271,11 +332,19 @@ void Device::run(Kernel k,U x,U y,std::initializer_list<U> args){
     if(!x || !y || x>65535 || y>65535 || args.size()>32)throw Error("Vulkan dispatch bounds");
     U params[32]{};
     std::copy(args.begin(),args.end(),params);
+    if(s.queries && s.samples.empty()){
+        vkCmdResetQueryPool(s.cmd,s.queries,0,State::maxOps+1);
+        vkCmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.queries,0);
+    }
     vkCmdBindPipeline(s.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipelines[k]);
     vkCmdPushConstants(s.cmd,s.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(params),params);
     vkCmdDispatch(s.cmd,x,y,1);
     s.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+    if(s.queries && s.samples.size()<State::maxOps){
+        s.samples.push_back({U(k),params[3],params[4],params[5],params[6]});
+        vkCmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.queries,U(s.samples.size()));
+    }
     ++dispatches;
 }
 V Device::read(U offset,U length){

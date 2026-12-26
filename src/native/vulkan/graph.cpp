@@ -12,10 +12,12 @@ struct Slice { U offset,length; };
 struct Tensor {
     U h=0,w=0,c=0;
     std::shared_ptr<Slice> storage;
-    U addr()const{return storage->offset;}
+    // Nonzero pitch denotes a channel view inside a live DET aggregation.
+    U channel=0,pitch=0;
+    U addr()const{return storage->offset+channel;}
     U size()const{return h*w*c;}
 };
-struct Param {U offset;std::vector<size_t> shape;};
+struct Param {U offset;std::vector<size_t> shape;bool token=false;};
 using Table=std::unordered_map<S,Param>;
 constexpr U MiB=1024*1024/sizeof(float);
 void require(bool ok,const S& msg){if(!ok)throw Error("GPU graph: "+msg);}
@@ -32,16 +34,36 @@ void pack(const Weights& weights,Table& params,V& blob){
         auto shape=t.shape;
         blob.resize((blob.size()+3)&~size_t(3));
         U base=U(blob.size());
+        bool alignOutput=name=="decoder.fc.weight" || name=="decoder.fc.bias" ||
+                         name.find(".dcn.conv_offset.")!=S::npos;
+        if(alignOutput)
+            require(shape[0]==(name.find("decoder.fc.")==0?19685u:54u),"projection output channels");
         params.emplace(name,Param{base,shape});
         if((shape.size()==2 || shape.size()==4) && name!="decoder.embedding.weight"){
             size_t n=shape[0],ic=shape[1],taps=values.size()/n/ic;
-            blob.resize(base+values.size());
+            // AR token projections load one tile of 16 columns per workgroup.
+            // Cross-attention KV is a full visual projection, not a token step.
+            if(name=="decoder.tgt_word_prj.weight" ||
+               (name.rfind("decoder.decoder.",0)==0 && name.find(".cross_attn.kv.")==S::npos)){
+                require(taps==1 && ic%8==0,"AR projection shape");
+                blob.resize(base+((n+15)&~size_t(15))*ic);
+                for(size_t o=0;o<n;o++)for(size_t i=0;i<ic;i++)
+                    blob[base+((o/16)*ic+i)*16+o%16]=values[o*ic+i];
+                params.at(name).token=true;
+                continue;
+            }
+            // Align the DCN offsets and CTC logits for the vector projection.
+            // Only the physical row stride changes, never the class count.
+            size_t pitch=alignOutput?((n+3)&~size_t(3)):n;
+            blob.resize(base+pitch*ic*taps);
             for(size_t o=0;o<n;o++)for(size_t i=0;i<ic;i++)for(size_t k=0;k<taps;k++)
-                blob[base+(k*ic+i)*n+o]=values[(o*ic+i)*taps+k];
+                blob[base+(k*ic+i)*pitch+o]=values[(o*ic+i)*taps+k];
+            params.at(name).shape[0]=pitch;
         }else{
             if(name.size()>12 && name.substr(name.size()-12)==".running_var")
                 for(auto& v:values)v=1.f/std::sqrt(v+1e-5f);
             blob.insert(blob.end(),values.begin(),values.end());
+            if(alignOutput)blob.resize((blob.size()+3)&~size_t(3));
         }
     }
     for(auto& [key,t]:params){
@@ -120,7 +142,7 @@ struct Graph::Impl {
         params=&table;
         auto t=alloc(h,w,3);
         require(t.size()==data.size(),"input size");
-        gpu->beginInput(t.addr(),data);
+        gpu->beginInput(t.addr(),data.data(),data.size());
         return t;
     }
     void flat(Kernel k,U n,std::initializer_list<U> args){
@@ -136,12 +158,22 @@ struct Graph::Impl {
         // Wide owns each destination vector once. Residual and SwiGLU
         // read the previous vector before overwriting it, never the input.
         bool wide=ic%16==0 && n%4==0 && n>=16;
-        bool vector=x.h*x.w==1 && !b && k==1 && bnKey.empty();
-        if(target)require((wide || vector) && target->c==n && target->h==x.h/sy && target->w==x.w/sx
+        if(op==7)require(wide && n==3*ic && ic%32==0 && k==1 && !target &&
+                         bias && batch && x.h%batch==0,"encoder QKV shape");
+        if(op==8)require(wide && n==2*ic && ic==384 && k==1 && !target &&
+                         !bias && batch && x.h%batch==0,"decoder KV shape");
+        bool vector=weight.token;
+        if(vector)require(x.h==1 && x.w<=2 && !b && k==1 && bnKey.empty(),"token projection");
+        if(x.pitch || (target && target->pitch))
+            require(params==&det && (wide || ic==1) && !bnKey.empty() && sx==1 && sy==1,
+                    "strided block");
+        if(target)require((wide || vector || (ic==1 && target->pitch)) &&
+                          target->c==n && target->h==x.h/sy && target->w==x.w/sx
                           && target->addr()!=x.addr(),"in-place projection");
-        auto y=target?*target:alloc(x.h/sy,x.w/sx,n);
+        // A depthwise layer needs dense scratch until BN writes the slice.
+        auto y=target && (wide || vector)?*target:alloc(x.h/sy,x.w/sx,n);
         if(ic==1 && k>1){
-            require(n==x.c && sx==sy,key);
+            require(n==x.c && sx==sy && !x.pitch,key);
             require(n%4==0,"depthwise alignment");
             // Keep DET on the original reduction. Vectorized rounding can move
             // a crop boundary enough to fail CTC score parity on Radeon.
@@ -158,7 +190,7 @@ struct Graph::Impl {
             U parts=k==1?1:batch;
             U rows=y.h*y.w/parts;
             if(vector){
-                gpu->run(Vector,(n+15)/16,1,{x.addr(),weight.offset,y.addr(),1,n,ic,op});
+                gpu->run(x.w==1?Vector:VectorPair,(n+15)/16,1,{x.addr(),weight.offset,y.addr(),x.w,n,ic,op});
                 return y;
             }else if(wide){
                 U mean=0,scale=0,shift=0;
@@ -170,10 +202,10 @@ struct Graph::Impl {
                 bool narrow=n<=32;
                 U tile=narrow?32:64;
                 for(U i=0;i<parts;i++)
-                    gpu->run(narrow?Narrow:Wide,(n+tile-1)/tile,(rows+tile-1)/tile,
+                    gpu->run((op==7 || op==8)?Qkv:(narrow?Narrow:Wide),(n+tile-1)/tile,(rows+tile-1)/tile,
                          {x.addr()+i*(x.size()/parts),weight.offset,y.addr()+i*(y.size()/parts),
                           rows,n,ic*k*k,k,ic,x.w,x.h/parts,y.w,sx,sy,b,
-                          op,mean,scale,shift});
+                          op,mean,scale,shift,x.pitch,y.pitch,x.h*x.w/batch});
                 return y;
             }
             else
@@ -182,14 +214,15 @@ struct Graph::Impl {
                          {x.addr()+i*(x.size()/parts),weight.offset,y.addr()+i*(y.size()/parts),
                           rows,n,ic*k*k,k,ic,x.w,x.h/parts,y.w,sx,sy,b});
         }
-        if(!bnKey.empty())return bn(y,bnKey,op);
+        if(!bnKey.empty())return bn(y,bnKey,op,target);
         require(!op,"unsupported projection epilogue");
         return y;
     }
-    Tensor bn(Tensor x,const S& key,U activation){
-        flat(Point,x.size(),{5,x.addr(),x.addr(),x.size(),x.c,at(key+".running_mean"),
-                            at(key+".weight"),at(key+".bias"),activation});
-        return x;
+    Tensor bn(const Tensor& x,const S& key,U activation,const Tensor* target=nullptr){
+        auto y=target?*target:x;
+        flat(Point,x.size(),{5,x.addr(),y.addr(),x.size(),x.c,at(key+".running_mean"),
+                            at(key+".weight"),at(key+".bias"),activation,y.pitch});
+        return y;
     }
     Tensor norm(const Tensor& x,const S& key,bool center=false){
         auto y=alloc(x.h,x.w,x.c);
@@ -204,28 +237,26 @@ struct Graph::Impl {
         require(x.size()==y.size(),"residual dimensions");
         flat(Point,x.size(),{op,x.addr(),x.addr(),x.size(),x.c,y.addr()});
     }
-    void rope(const Tensor& qkv,U width,U step=0){
-        U c=qkv.c/3;
-        U span=qkv.size()/batch;
-        for(U i=0;i<batch;i++)flat(Point,span/3,{7,qkv.addr()+i*span,0,span/3,c,width,step});
+    Tensor decoderAttention(const Tensor& q,U kv,U n,U stride){
+        constexpr U dim=384;
+        require(q.h==1 && q.w<=2 && n<=1280 && (q.c==dim || q.c==3*dim),"decoder attention");
+        auto y=alloc(1,q.w,dim);
+        gpu->run(Attention,q.w,dim/32,{q.addr(),kv,y.addr(),dim,n,2*dim,q.c,stride});
+        return y;
     }
-    Tensor attend(const Tensor& q,U kv,U n,U pitch,U c){
-        require(n<=1280 && c%32==0,"attention shape");
+    Tensor encoderAttention(const Tensor& q){
+        U c=q.c/3,n=q.h*q.w/batch;
+        require(n<=1280 && c%32==0 && n%4==0 && q.h%batch==0,"encoder attention");
         auto y=alloc(q.h,q.w,c);
-        if(q.h*q.w==1){
-            gpu->run(Attention,1,c/32,{q.addr(),kv,y.addr(),c,n,pitch});
-        }else{
-            require(q.h*q.w==batch*n && n%4==0 && pitch==3*c,"encoder attention");
-            // Keep the scratch budget fixed. Each (line, head) owns its
-            // own score rows and each softmax spans exactly n keys.
-            U heads=c/32,chunk=256/batch;
-            auto scratch=alloc(batch*heads,std::min(n,chunk),n);
-            for(U base=0;base<n;base+=chunk){
-                U rows=std::min(n-base,chunk),groups=batch*heads*((rows+31)/32);
-                gpu->run(Tile,(n+31)/32,groups,{q.addr(),scratch.addr(),y.addr(),n,c,rows,base,0});
-                gpu->run(Softmax,batch*rows*heads,1,{scratch.addr(),n});
-                gpu->run(Tile,1,groups,{q.addr(),scratch.addr(),y.addr(),n,c,rows,base,1});
-            }
+        // Keep the scratch budget fixed. Each (line, head) owns its
+        // own score rows and each softmax spans exactly n keys.
+        U heads=c/32,chunk=256/batch;
+        auto scratch=alloc(batch*heads,std::min(n,chunk),n);
+        for(U base=0;base<n;base+=chunk){
+            U rows=std::min(n-base,chunk),groups=batch*heads*((rows+31)/32);
+            gpu->run(Tile,(n+31)/32,groups,{q.addr(),scratch.addr(),y.addr(),n,c,rows,base,0});
+            gpu->run(Softmax,batch*rows*heads,1,{scratch.addr(),n});
+            gpu->run(Tile,1,groups,{q.addr(),scratch.addr(),y.addr(),n,c,rows,base,1});
         }
         return y;
     }
@@ -248,9 +279,8 @@ struct Graph::Impl {
                     z=unary(product(z,p+"pw1",true),2);
                     product(z,p+"pw2",true,1,1,&x,1);
                 }else{
-                    auto qkv=product(norm(x,p+"norm1"),p+"qkv",true);
-                    rope(qkv,x.w);
-                    auto z=attend(qkv,qkv.addr()+x.c,x.h*x.w/batch,3*x.c,x.c);
+                    auto qkv=product(norm(x,p+"norm1"),p+"qkv",true,1,1,nullptr,7);
+                    auto z=encoderAttention(qkv);
                     product(z,p+"proj",true,1,1,&x,1);
                     mlp(x,norm(x,p+"norm2"),p+"mlp.");
                 }
@@ -262,14 +292,13 @@ struct Graph::Impl {
         }
         return x;
     }
-    V greedy(const Tensor& logits){
-        require(logits.h==1 && logits.c==19685,"greedy head");
-        auto pairs=alloc(1,logits.w,2);
-        gpu->run(Top,logits.w,1,{logits.addr(),pairs.addr(),logits.c});
-        auto out=gpu->read(pairs.addr(),pairs.size());
-        for(size_t i=0;i<out.size();i+=2)
-            require(out[i]>=0 && out[i]<logits.c && out[i+1]>0 && out[i+1]<=1,"nonfinite head output");
-        return out;
+    static constexpr U classes=19685;
+    void selectTop(const Tensor& logits,U dst){
+        require(logits.h==1 && (logits.c==classes || logits.c==((classes+3)&~3u)),"greedy head");
+        gpu->run(Top,logits.w,1,{logits.addr(),dst,classes,logits.c});
+    }
+    static void checkPair(float id,float score){
+        require(id>=0 && id<classes && score>0 && score<=1,"nonfinite head output");
     }
     V ctc(const Tensor& x){
         auto pooled=alloc(1,x.w*batch,x.c);
@@ -278,38 +307,68 @@ struct Graph::Impl {
             flat(Point,span,{8,x.addr()+i*(x.size()/batch),pooled.addr()+i*span,span,x.c,x.h/batch});
         auto head=unary(product(pooled,"encoder.last_stage_layer.last_conv"),3);
         auto logits=product(head,"decoder.fc",true);
-        return greedy(logits);
+        auto pairs=alloc(1,logits.w,2);
+        selectTop(logits,pairs.addr());
+        auto out=gpu->read(pairs.addr(),2*logits.w);
+        for(size_t i=0;i<out.size();i+=2)checkPair(out[i],out[i+1]);
+        return out;
     }
-    void generate(const Tensor& visual,rec::Encoder::Generation& result){
-        constexpr U dim=384,limit=200;
+    void generate(const Tensor& visual,rec::Encoder::Generation* results){
+        constexpr U dim=384,limit=200,chunk=4,historyStride=limit*2*dim;
+        const U tokens=visual.h*visual.w/batch,visualStride=tokens*2*dim;
         Tensor kv[2],history[2];
         S prefix[]={"decoder.decoder.0.","decoder.decoder.1."};
         for(int i=0;i<2;i++){
-            kv[i]=product(visual,prefix[i]+"cross_attn.kv");
-            history[i]=alloc(1,limit,dim*2);
+            kv[i]=product(visual,prefix[i]+"cross_attn.kv",false,1,1,nullptr,8);
+            history[i]=alloc(batch,limit,dim*2);
         }
-        U token=19685;
+        // Read back four steps at a time and discard each suffix after EOS.
+        // Each line owns its KV cache. Only active rows share projection weights.
+        // Keep the original cache index when row zero finishes before row one.
+        auto pairs=alloc(batch,chunk,2);
+        U active=batch,first=0,embedding=at("decoder.embedding.weight");
+        U token[2]={classes,classes};
         for(U step=0;step<limit;step++){
-            if(step)gpu->begin();
-            auto x=alloc(1,1,dim);
-            flat(Point,dim,{0,at("decoder.embedding.weight")+token*dim,x.addr(),dim,dim});
+            U slot=step%chunk;
+            if(step && !slot)gpu->begin();
+            auto x=alloc(1,active,dim);
+            U previous=slot?pairs.addr()+2*active*(slot-1):0;
+            flat(Point,x.size(),{10,embedding,x.addr(),x.size(),dim,previous,token[first],token[1]});
             for(int i=0;i<2;i++){
                 const S& p=prefix[i];
                 auto qkv=product(norm(x,p+"norm1"),p+"self_attn.qkv");
-                rope(qkv,0,step);
-                U cache=history[i].addr();
-                flat(Point,2*dim,{0,qkv.addr()+dim,cache+step*2*dim,2*dim,dim});
-                product(attend(qkv,cache,step+1,2*dim,dim),p+"self_attn.out_proj",false,1,1,&x,1);
+                U cache=history[i].addr()+first*historyStride;
+                // Rotate Q in place and write rotated K and raw V directly to history.
+                flat(Point,active*dim,{7,qkv.addr(),cache+step*2*dim,active*dim,dim,historyStride,step});
+                auto self=decoderAttention(qkv,cache,step+1,historyStride);
+                product(self,p+"self_attn.out_proj",false,1,1,&x,1);
                 auto q=product(norm(x,p+"norm2"),p+"cross_attn.q");
-                product(attend(q,kv[i].addr(),visual.h*visual.w,2*dim,dim),p+"cross_attn.out_proj",false,1,1,&x,1);
+                auto cross=decoderAttention(q,kv[i].addr()+first*visualStride,tokens,visualStride);
+                product(cross,p+"cross_attn.out_proj",false,1,1,&x,1);
                 mlp(x,norm(x,p+"norm3"),p+"ffn.");
             }
             auto logits=product(norm(x,"decoder.norm_out"),"decoder.tgt_word_prj");
-            auto pair=greedy(logits);
-            token=U(pair[0]);
-            result.ids.push_back(token);
-            result.probabilities.push_back(pair[1]);
-            if(!token)break;
+            selectTop(logits,pairs.addr()+2*active*slot);
+            if(slot+1==chunk || step+1==limit){
+                auto values=gpu->read(pairs.addr(),2*active*(slot+1));
+                for(U r=0;r<active;r++){
+                    auto& result=results[first+r];
+                    for(U j=0;j<=slot;j++){
+                        U pos=2*(j*active+r);
+                        checkPair(values[pos],values[pos+1]);
+                        token[first+r]=U(values[pos]);
+                        result.ids.push_back(token[first+r]);
+                        result.probabilities.push_back(values[pos+1]);
+                        if(!token[first+r])break;
+                    }
+                }
+                // With at most two lines the live range is always contiguous.
+                if(!token[first]){
+                    if(active==1 || !token[1])return;
+                    first=1;
+                    active=1;
+                }else if(active==2 && !token[1])active=1;
+            }
         }
     }
 
@@ -345,8 +404,16 @@ struct Graph::Impl {
             Tensor z=x;
             for(int l=0;l<6;l++){
                 S k=q+".layers."+std::to_string(l);
-                z=s==2?block(block(z,k+".conv1",1,0),k+".conv2"):block(z,k);
-                insert(cat,z,cursor);
+                if(s==2){
+                    z=block(z,k+".conv1",1,0);
+                    k+=".conv2";
+                }
+                // Each layer writes its own channel range. Later layers read
+                // earlier ranges with the parent stride until aggregation.
+                U n=U(det.at(k+".conv.weight").shape.at(0));
+                require(n%4==0 && cursor+n<=channels && channels%4==0,"aggregation slice");
+                Tensor slice{x.h,x.w,n,cat.storage,cursor,channels};
+                z=product(z,k+".conv",false,1,1,&slice,1,k+".bn");
                 cursor+=z.c;
             }
             require(cursor==channels,"aggregation channels");
@@ -359,7 +426,7 @@ struct Graph::Impl {
             auto y=product(x,a+"reduce",false,1,1,nullptr,1,a+"bn1");
             auto d=product(y,a+"dcn.conv_offset",true);
             auto patch=alloc(y.h,y.w,9*y.c);
-            flat(Spatial,patch.size(),{4,y.addr(),patch.addr(),patch.size(),y.h,y.w,y.c,y.w,d.addr()});
+            flat(Spatial,patch.size(),{4,y.addr(),patch.addr(),patch.size(),y.h,y.w,y.c,y.w,d.addr(),d.c});
             auto z=alloc(y.h,y.w,y.c);
             gpu->run(Wide,(y.c+63)/64,(y.h*y.w+63)/64,
                      {patch.addr(),at(a+"dcn.weight"),z.addr(),y.h*y.w,y.c,9*y.c,1,9*y.c});
@@ -367,8 +434,20 @@ struct Graph::Impl {
         }
         return x;
     }
-    V detect(const V& data,U h,U w){
-        auto x=stem(input(data,1600,1600,det));
+    Tensor resize(const std::vector<U>& data,U h,U w,const rec::Crop& img){
+        params=&det;
+        batch=1;
+        auto image=alloc(1600,1600,3);
+        U channels=img.format==rec::Format::Gray?1:3;
+        Device::Rows rows{img.data,img.stride,size_t(img.w)*channels,size_t(img.h)};
+        auto source=alloc(1,1,U(data.size()+rows.words()));
+        gpu->beginInput(source.addr(),data.data(),data.size(),rows);
+        flat(Resize,1600*1600,{source.addr(),image.addr(),w,h,U(img.w),channels,
+                               U(img.format==rec::Format::BGR),source.addr()+U(data.size())});
+        return image;
+    }
+    V detect(Tensor image,U h,U w){
+        auto x=stem(std::move(image));
         for(int s=0;s<3;s++)x=stage(std::move(x),s);
         x=product(product(x,"neck.lateral_convs.0.conv",true),"neck.fpn_convs.0.conv",true);
         auto y=alloc(400,400,x.c);
@@ -405,14 +484,19 @@ Graph::Graph(int index,uint64_t budget,const Weights* det,const Weights* rec):
     impl(std::make_unique<Impl>(index,budget,det,rec)){}
 Graph::~Graph()=default;
 const Device& Graph::device()const{return *impl->gpu;}
-V Graph::detect(const V& v,U h,U w){return impl->detect(v,h,w);}
+V Graph::detect(const V& v,U h,U w){
+    return impl->detect(impl->input(v,1600,1600,impl->det),h,w);
+}
+V Graph::detectPacked(const std::vector<U>& data,U h,U w,const rec::Crop& img){
+    return impl->detect(impl->resize(data,h,w,img),h,w);
+}
 bool Graph::canPair(U h,U w)const{
     // Keep smaller user-specified workspaces on the original single-line path.
     return impl->gpu->capacity-impl->start >= (h*w<=8192?32u:64u)*MiB;
 }
 V Graph::recognize(const V& v,U h,U w,rec::Encoder::Generation* ar,const V* second){
     require(h && w && h<=64 && w<=640 && h%8==0 && w%4==0 && h*w<=20480 && v.size()==3*h*w,"input dimensions");
-    require(!second || (!ar && second->size()==v.size() && canPair(h,w)),"paired CTC input");
+    require(!second || (second->size()==v.size() && canPair(h,w)),"paired REC input");
     U lines=second?2:1;
     V nhwc(lines*v.size());
     for(U line=0;line<lines;line++){
@@ -422,7 +506,7 @@ V Graph::recognize(const V& v,U h,U w,rec::Encoder::Generation* ar,const V* seco
     }
     auto x=impl->encode(impl->input(nhwc,lines*h,w,impl->rec,lines));
     if(!ar)return impl->ctc(x);
-    impl->generate(x,*ar);
+    impl->generate(x,ar);
     return {};
 }
 }

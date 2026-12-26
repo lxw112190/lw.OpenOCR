@@ -208,6 +208,38 @@ T prepare(const rec::Crop& a,int h,int w){
     }
     return t;
 }
+#ifdef LWOCR_ENABLE_VULKAN
+// The upload contains the exact CPU filter and normalization
+// table, followed by tight source rows. Bound both upload and tap count.
+gpu::V detect_gpu(gpu::Graph& graph,const rec::Crop& img,int h,int w){
+    auto fallback=[&]{return graph.detect(prepare(img,h,w).a.values,h,w);};
+    const int channels=img.format==rec::Format::Gray?1:3;
+    const size_t stride=size_t(img.w)*channels;
+    const size_t pixels=(stride*img.h+3)/4;
+    if(pixels>=gpu::Device::stagingWords || img.h>8192 || img.w>8192)return fallback();
+    auto xs=taps(img.w,w),ys=taps(img.h,h);
+    size_t header=3*(w+h)+3*256;
+    for(const auto* axis:{&xs,&ys})for(const auto& t:*axis){
+        if(t.w.empty() || t.w.size()>16)return fallback();
+        header+=t.w.size();
+    }
+    if(header+pixels>gpu::Device::stagingWords)return fallback();
+    std::vector<uint32_t> data(header);
+    size_t cursor=0,weights=3*(w+h)+3*256;
+    for(const auto* axis:{&xs,&ys})for(const auto& t:*axis){
+        data[cursor++]=uint32_t(t.start);
+        data[cursor++]=uint32_t(weights);
+        data[cursor++]=uint32_t(t.w.size());
+        for(int weight:t.w)data[weights++]=uint32_t(weight);
+    }
+    for(int i=0;i<256;i++){
+        float rgb[]={(i-123.675f)/58.395f,(i-116.28f)/57.12f,(i-103.53f)/57.375f};
+        std::memcpy(data.data()+cursor,rgb,sizeof(rgb));
+        cursor+=3;
+    }
+    return graph.detectPacked(data,h,w,img);
+}
+#endif
 float sigmoid(float x){return 1.f/(1.f+std::exp(-x));}
 // A deformable group shares one grid location and mask for all its channels.
 void sample_group(const T& t,float y,float x,float mask,int start,int count,float* dst,[[maybe_unused]] bool wide){
@@ -849,7 +881,7 @@ std::vector<Region> Detector::detect(const rec::Crop& img)const{
 #ifdef LWOCR_ENABLE_VULKAN
     gpu::V records;
     if(graph){
-        records=graph->detect(prepare(img,h,w).a.values,h,w);
+        records=detect_gpu(*graph,img,h,w);
         for(size_t j=1;j<records.size();j+=17){
             float score=sigmoid(records[j+1])*sigmoid(records[j+2]);
             if(score>.2f)candidates.push_back({score,int(records[j]),records.data()+j+3});

@@ -1,24 +1,32 @@
 #version 450
 #include "common.glsl"
-// Eight independent partial sums per output; the tail participates in barriers.
+// One weight tile per workgroup, reused across active AR lines.
+// Keep the eight partial sums in the same order for one and two lines.
+layout(constant_id=0) const uint lines=1;
 layout(local_size_x=16,local_size_y=8) in;
-shared float part[8][16];
+shared float part[lines][8][16];
 void main(){
     uint col=gl_GlobalInvocationID.x,x=gl_LocalInvocationID.x,y=gl_LocalInvocationID.y;
-    float s=0;
-    if(col<p[4]){
-        for(uint k=y;k<p[5];k+=8)s+=a[p[0]+k]*a[p[1]+k*p[4]+col];
+    uint tile=p[1]+gl_WorkGroupID.x*p[5]*16+x;
+    float s[lines];
+    for(uint r=0;r<lines;r++)s[r]=0;
+    for(uint k=y;k<p[5];k+=8){
+        float weight=a[tile+16*k];
+        for(uint r=0;r<lines;r++)s[r]+=a[p[0]+r*p[5]+k]*weight;
     }
-    part[y][x]=s;
+    for(uint r=0;r<lines;r++)part[r][y][x]=s[r];
     barrier();
     if(y==0 && col<p[4]){
-        for(int j=1;j<8;j++)s+=part[j][x];
-        uint dst=p[2]+col;
-        if(p[6]==1)s+=a[dst];
-        if(p[6]==4){
-            float gate=a[dst];
-            s=gate/(1+exp(-gate))*s;
+        for(uint r=0;r<lines;r++){
+            float v=s[r];
+            for(int j=1;j<8;j++)v+=part[r][j][x];
+            uint dst=p[2]+r*p[4]+col;
+            if(p[6]==1)v+=a[dst];
+            if(p[6]==4){
+                float gate=a[dst];
+                v=gate/(1+exp(-gate))*v;
+            }
+            a[dst]=v;
         }
-        a[dst]=s;
     }
 }

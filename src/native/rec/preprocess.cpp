@@ -37,12 +37,14 @@ struct Filter {
 std::vector<Filter> filters(int src, int dst) {
     const double scale = double(src)/dst, radius = 2*std::max(1.,scale), inv=2/radius;
     std::vector<Filter> result(dst);
+    std::vector<double> weights;
     for (int i=0; i<dst; ++i) {
         auto& f=result[i];
         const double center=(i+0.5)*scale;
         f.start=std::max(0,int(center-radius+0.5));
         int end=std::min(src,int(center+radius+0.5));
-        std::vector<double> weights;
+        weights.clear();
+        f.coeff.reserve(end-f.start);
         double total=0;
         for (int j=f.start; j<end; ++j) {
             double x=std::abs((j-center+0.5)*inv);
@@ -78,6 +80,39 @@ std::vector<float> preprocess(const Crop& c) {
     std::vector<float> out(3*h*w,1.f);
     if (std::min(c.w,c.h)<2) return out;
     auto horizontal=filters(c.w,w), vertical=filters(c.h,h);
+    // For ordinary RGB crops compute all channels together and walk the
+    // vertical filter in contiguous rows. Keep large scratch bounded below.
+    if(c.format!=Format::Gray && size_t(c.h)*w<=1024*1024){
+        auto clampByte=[](int64_t sum){return uint8_t(std::clamp<int64_t>(sum/(1<<22),0,255));};
+        const int pitch=3*w;
+        std::vector<uint8_t> rgb(size_t(c.h)*pitch);
+        for(int y=0;y<c.h;y++){
+            auto src=c.data+c.stride*y;
+            auto dst=rgb.data()+y*pitch;
+            for(const auto& f:horizontal){
+                auto pixel=src+3*f.start;
+                int64_t r=1<<21,g=r,b=r;
+                for(int64_t a:f.coeff){
+                    r+=a*pixel[0];g+=a*pixel[1];b+=a*pixel[2];
+                    pixel+=3;
+                }
+                if(c.format==Format::BGR)std::swap(r,b);
+                *dst++=clampByte(r);*dst++=clampByte(g);*dst++=clampByte(b);
+            }
+        }
+        std::vector<int64_t> row(pitch);
+        for(int y=0;y<h;y++){
+            std::fill(row.begin(),row.end(),1<<21);
+            auto src=rgb.data()+vertical[y].start*pitch;
+            for(int64_t a:vertical[y].coeff){
+                for(int j=0;j<pitch;j++)row[j]+=src[j]*a;
+                src+=pitch;
+            }
+            for(int j=0;j<3;j++)for(int x=0;x<w;x++)
+                out[(j*h+y)*w+x]=(clampByte(row[3*x+j])/255.f-0.5f)/0.5f;
+        }
+        return out;
+    }
     // A tall crop uses a narrow output. The 1 Mi dimension cap bounds this plane.
     std::vector<uint8_t> tmp(size_t(c.h)*w);
     for (int ch=0; ch<3; ++ch) {

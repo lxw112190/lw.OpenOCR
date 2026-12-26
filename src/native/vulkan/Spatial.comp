@@ -19,7 +19,10 @@ void main(){
     float z=0;
     if(p[0]==1){
         int k=int(p[8]);
-        for(int t=0;t<k*k;t++)
+        if(k==5 && p[9]==1){
+            for(int t=0;t<25;t++)
+                z+=pixel(y+t/5-2,x+t%5-2,ch)*a[p[10]+uint(t)*p[6]+ch];
+        }else for(int t=0;t<k*k;t++)
             z+=pixel(y*int(p[9])+t/k-k/2,x*int(p[9])+t%k-k/2,ch)*a[p[10]+uint(t)*p[6]+ch];
         if(p[11]!=0)z+=a[p[11]+ch];
     }else if(p[0]==2){
@@ -30,7 +33,7 @@ void main(){
     }else{ // deformable 3x3, two offset groups
         int t=int(r%9);
         r/=9;
-        uint pos=uint(t)+(ch>=p[6]/2?9:0),d=p[8]+r*54;
+        uint pos=uint(t)+(ch>=p[6]/2?9:0),d=p[8]+r*p[9];
         vec2 uv=vec2(int(r/side)+t/3-1,int(r%side)+t%3-1)+vec2(a[d+2*pos],a[d+2*pos+1]);
         precise vec2 grid=(((uv+0.5)*2/float(side)-1)+1)*float(side)*0.5-0.5;
         if(all(greaterThan(grid,vec2(-1)))&&all(lessThan(grid,vec2(side))))

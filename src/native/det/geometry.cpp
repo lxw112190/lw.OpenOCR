@@ -93,6 +93,12 @@ Patch crop(const rec::Crop& im,const Quad& q){
     double det=a*d-b*c;
     if(std::abs(det)<1e-10)throw std::runtime_error("degenerate crop");
     double g=(rx*d-b*ry)/det,f=(a*ry-rx*c)/det;
+    // The map already quantizes both coordinates to 1/32 of a pixel.
+    static const auto table=[]{
+        std::array<std::array<double,4>,32> rows{};
+        for(int i=0;i<32;i++)cubic(i/32.,rows[i].data());
+        return rows;
+    }();
     for(int y=0;y<h;y++)for(int x=0;x<w;x++){
         double u=double(x)/w,v=double(y)/h,z=1+g*u+f*v;
         auto map=[&](double p,double r,double s,int bound){
@@ -102,15 +108,32 @@ Patch crop(const rec::Crop& im,const Quad& q){
         };
         double sx=map(q[0].x,q[1].x,q[3].x,im.w),sy=map(q[0].y,q[1].y,q[3].y,im.h);
         int ix=int(std::floor(sx)),iy=int(std::floor(sy));
-        double wx[4],wy[4];
-        cubic(sx-ix,wx);cubic(sy-iy,wy);
+        const auto& wx=table[int((sx-ix)*32)];
+        const auto& wy=table[int((sy-iy)*32)];
         int dst=rotate?(w-1-x)*h+y:y*w+x;
-        for(int k=0;k<3;k++){
-            double sum=0;
-            for(int j=0;j<4;j++)for(int i=0;i<4;i++)
-                sum+=wx[i]*wy[j]*channel(im,std::clamp(ix+i-1,0,im.w-1),std::clamp(iy+j-1,0,im.h-1),k);
-            out.pixels[dst*3+k]=uint8_t(std::clamp(std::floor(sum+.5),0.,255.));
+        const bool gray=im.format==rec::Format::Gray;
+        const int channels=gray?1:3;
+        int offsets[4];
+        for(int i=0;i<4;i++)offsets[i]=channels*std::clamp(ix+i-1,0,im.w-1);
+        double r=0,gc=0,bc=0;
+        for(int j=0;j<4;j++){
+            auto row=im.data+size_t(std::clamp(iy+j-1,0,im.h-1))*im.stride;
+            for(int i=0;i<4;i++){
+                auto pixel=row+offsets[i];
+                double weight=wx[i]*wy[j];
+                r+=weight*pixel[0];
+                if(!gray){
+                    gc+=weight*pixel[1];
+                    bc+=weight*pixel[2];
+                }
+            }
         }
+        auto rounded=[](double s){return uint8_t(std::clamp(std::floor(s+.5),0.,255.));};
+        if(im.format==rec::Format::BGR)std::swap(r,bc);
+        auto rgb=out.pixels.data()+dst*3;
+        rgb[0]=rounded(r);
+        rgb[1]=gray?rgb[0]:rounded(gc);
+        rgb[2]=gray?rgb[0]:rounded(bc);
     }
     return out;
 }

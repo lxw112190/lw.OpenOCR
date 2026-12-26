@@ -11,14 +11,20 @@ void main(){
     uint i=index1D(),op=p[0],src=p[1],dst=p[2],c=p[4];
     if(i>=p[3])return;
     uint j=i%c;
-    if(op==7){ // 2D encoder RoPE or 1D decoder RoPE
-        uint token=i/c, lane=i%16;
-        float coord=p[5]!=0?float(lane<8?token/p[5]:token%p[5]):float(p[6]);
-        float angle=coord*pow(10000.0,p[5]!=0?-float(lane%8)/8:-float(lane)/16);
-        uint off=src+token*3*c+2*j;
+    if(op==10){
+        uint row=i/c;
+        uint token=p[5]!=0?uint(a[p[5]+2*row]):p[6+row];
+        a[dst+i]=a[src+token*c+j];
+        return;
+    }
+    if(op==7){ // Decoder RoPE and append to the line's own KV cache.
+        uint row=i/c,base=src+row*3*c,cache=dst+row*p[5];
+        float angle=float(p[6])*pow(10000.0,-float(j%16)/16);
+        uint off=base+2*j,outPos=j<c/2?off:cache+2*j-c;
         float u=a[off],v=a[off+1],co=cos(angle),si=sin(angle);
-        a[off]=u*co-v*si;
-        a[off+1]=u*si+v*co;
+        a[outPos]=u*co-v*si;
+        a[outPos+1]=u*si+v*co;
+        a[cache+c+j]=a[base+2*c+j];
         return;
     }
     float x=a[src+i];
@@ -30,6 +36,7 @@ void main(){
         x=(x-a[p[5]+j])*a[p[6]+j]+a[p[7]+j];
         if(p[8]==1)x=max(x,0);
         if(p[8]==2)x=gelu(x);
+        if(p[9]!=0){a[dst+(i/c)*p[9]+j]=x;return;}
     }
     if(op==6)x=max(x,0);
     if(op==8){
