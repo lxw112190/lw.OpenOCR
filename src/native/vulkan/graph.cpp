@@ -177,8 +177,11 @@ struct Graph::Impl {
             require(n%4==0,"depthwise alignment");
             // Keep DET on the original reduction. Vectorized rounding can move
             // a crop boundary enough to fail CTC score parity on Radeon.
-            if(params==&det)
-                flat(Spatial,y.size(),{1,x.addr(),y.addr(),y.size(),x.h,x.w,n,y.w,k,sx,weight.offset,b});
+            if(params==&det){
+                // Reuse adjacent windows only along the spatial axis.
+                U stripe=(k==5 && sx==1 && x.w%4==0)?4:1;
+                flat(Spatial,y.size()/stripe,{1,x.addr(),y.addr(),y.size()/stripe,x.h,x.w,n,y.w,k,sx,weight.offset,b,stripe});
+            }
             else
                 for(U i=0;i<batch;i++)
                     flat(Depthwise,y.size()/batch/4,{1,x.addr()+i*(x.size()/batch),y.addr()+i*(y.size()/batch),
@@ -233,10 +236,6 @@ struct Graph::Impl {
         flat(Point,x.size(),{op,x.addr(),x.addr(),x.size(),x.c});
         return x;
     }
-    void combine(const Tensor& x,const Tensor& y,U op=1){
-        require(x.size()==y.size(),"residual dimensions");
-        flat(Point,x.size(),{op,x.addr(),x.addr(),x.size(),x.c,y.addr()});
-    }
     Tensor decoderAttention(const Tensor& q,U kv,U n,U stride){
         constexpr U dim=384;
         require(q.h==1 && q.w<=2 && n<=1280 && (q.c==dim || q.c==3*dim),"decoder attention");
@@ -246,11 +245,16 @@ struct Graph::Impl {
     }
     Tensor encoderAttention(const Tensor& q){
         U c=q.c/3,n=q.h*q.w/batch;
-        require(n<=1280 && c%32==0 && n%4==0 && q.h%batch==0,"encoder attention");
+        require(n && n<=1280 && c && c%32==0 && n%4==0 && q.h%batch==0,"encoder attention");
         auto y=alloc(q.h,q.w,c);
-        // Keep the scratch budget fixed. Each (line, head) owns its
-        // own score rows and each softmax spans exactly n keys.
+        // In a page engine the DET workspace is idle during recognition.
+        // Fit more query rows in that space without growing the device heap.
+        // Small workspaces keep the original per-batch scratch limit.
         U heads=c/32,chunk=256/batch;
+        if(gpu->capacity-start>=128*MiB){
+            U rows=16*MiB/(batch*heads*n);
+            chunk=std::max(chunk,rows/32*32);
+        }
         auto scratch=alloc(batch*heads,std::min(n,chunk),n);
         for(U base=0;base<n;base+=chunk){
             U rows=std::min(n-base,chunk),groups=batch*heads*((rows+31)/32);
@@ -382,14 +386,12 @@ struct Graph::Impl {
     Tensor stem(Tensor x){
         S p="backbone.features.stem.stem";
         x=block(x,p+"1",2);
-        auto b=block(block(x,p+"2a"),p+"2b");
-        auto pool=alloc(x.h,x.w,x.c);
-        flat(Spatial,pool.size(),{2,x.addr(),pool.addr(),pool.size(),x.h,x.w,x.c,x.w});
+        // Pool and 2b write disjoint channel ranges in the concatenated feature map.
+        auto cat=alloc(x.h,x.w,2*x.c);
+        Tensor right{x.h,x.w,x.c,cat.storage,x.c,cat.c};
+        product(block(x,p+"2a"),p+"2b.conv",false,1,1,&right,1,p+"2b.bn");
+        flat(Spatial,x.size(),{2,x.addr(),cat.addr(),x.size(),x.h,x.w,x.c,x.w,cat.c});
         x={};
-        auto cat=alloc(pool.h,pool.w,pool.c+b.c);
-        insert(cat,pool,0);
-        insert(cat,b,pool.c);
-        pool=b={};
         return block(block(cat,p+"3",2),p+"4");
     }
     Tensor stage(Tensor x,int s){
@@ -417,9 +419,11 @@ struct Graph::Impl {
                 cursor+=z.c;
             }
             require(cursor==channels,"aggregation channels");
-            auto y=block(block(cat,q+".aggregation.0"),q+".aggregation.1");
-            if(b)combine(y,x);
-            x=y;
+            auto reduced=block(cat,q+".aggregation.0");
+            // Later blocks add the activated result to the previous block.
+            S out=q+".aggregation.1";
+            if(b)product(reduced,out+".conv",false,1,1,&x,9,out+".bn");
+            else x=block(reduced,out);
         }
         if(s){
             S a="backbone.dcn_adapters."+name+".";

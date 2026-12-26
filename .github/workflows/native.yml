@@ -78,6 +78,15 @@ jobs:
           $bundle = @(Get-ChildItem artifacts -Directory -Filter '*-evaluation')
           if ($bundle.Count -ne 1) { throw 'Expected one Studio package' }
           $dir = $bundle[0].FullName
+          $version = (Select-String -Path build/win-x64/CMakeCache.txt -Pattern '^CMAKE_PROJECT_VERSION:STATIC=(.+)$').Matches.Groups[1].Value
+          if (!$version) { throw 'Missing native project version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match v$version"
+          }
+          foreach ($file in 'app/lw.OpenOCR.WinForms.exe','app/lw.OpenOCR.NET.dll','sdk/lw.OpenOCR.NET.dll') {
+            $actual = [Reflection.AssemblyName]::GetAssemblyName("$dir/$file").Version.ToString(3)
+            if ($actual -ne $version) { throw "$file version $actual does not match $version" }
+          }
           & "$dir/verify-offline.ps1" -Model "$dir/app/models/OpenOCRv2" -Full -Ar -LinePpm tests/fixtures/line.ppm -ExpectedText '纯臻营养护发素'
           & "$dir/sdk/lw_openocr_cli.exe" full-ar --model "$dir/app/models/OpenOCRv2" --image tests/fixtures/line.ppm
           if ($LASTEXITCODE) { exit 1 }
@@ -135,10 +144,16 @@ jobs:
 
           推荐下载 **CPU-with-models.zip**。另提供 **Vulkan-with-models.zip** 体验版，需要兼容 Vulkan 1.1 的显卡驱动，请在设备列表中选择显卡。两个包均内置三个模型、C ABI、C# SDK 和 CLI。完整解压后运行 `app/lw.OpenOCR.WinForms.exe`。
 
-          相比 v1.0.0，Ryzen 7 7735H 上 8 线程整图 CTC 平均耗时从 2323 ms 降到 1584 ms，峰值工作集从 534 MiB 降到 398 MiB。20 页测试含合成页，283 条结果一致。模型加载从 83 ms 增至 122 ms，建议复用引擎。
+          ## 整图识别提速 · Faster full-page OCR
 
-          Extract the CPU package or the optional Vulkan preview and run `app/lw.OpenOCR.WinForms.exe`. Both include all three models. Select a GPU with a Vulkan 1.1 driver for acceleration. Full-page CPU CTC took 32% less time on our 20-page test. Model loading increased by 39 ms.
+          与 v1.1.0 相比，12 页中英混排合成图的整图 CTC 平均耗时在 RTX 4060 Laptop 上下降 40%，在 AMD Radeon 核显上下降 31%，在 Ryzen 7 7735H（8 线程）上下降 12%。同一设备上，24 张 SROIE 真实收据的 RTX CTC 平均耗时从 496 ms 降至 328 ms，1,503 条结果的文字、顺序、分数和坐标保持一致。模型与 C ABI 未变。
+
+          Extract the CPU package or the Vulkan preview and run `app/lw.OpenOCR.WinForms.exe`. Both include the detector, CTC and AR models. For GPU acceleration, select an adapter with a Vulkan 1.1 driver in Studio.
+
+          Compared with v1.1.0 on 12 synthetic Chinese/English pages, mean full-page CTC latency fell by 40% on an RTX 4060 Laptop, 31% on integrated Radeon graphics and 12% on a Ryzen 7 7735H with eight threads. On 24 SROIE receipts, RTX CTC averaged 328 ms instead of 496 ms. All 1,503 predictions matched across versions. Models and C ABI are unchanged.
+
+          预热后计时，不含加载、解码图片和显示。Timings exclude model loading, image decoding and display. [测试详情 / Measurements](https://github.com/lxw112190/lw.OpenOCR/blob/v1.2.0/docs/PERFORMANCE.md#v120)
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "lw.OpenOCR $GITHUB_REF_NAME — CPU performance and Vulkan preview" --notes-file notes.md \
+            --title "lw.OpenOCR $GITHUB_REF_NAME — Faster full-page OCR on CPU and Vulkan" --notes-file notes.md \
             *.zip *.zip.sha256

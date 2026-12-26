@@ -8,15 +8,22 @@
 
 Download **CPU-with-models.zip** for general use. To try GPU inference, choose **Vulkan-with-models.zip** and select an adapter in Studio. This preview requires a compatible Vulkan 1.1 driver. Both packages include the detector and both recognizers. The screenshot shows Vulkan with CTC. Studio has a Chinese interface.
 
-## v1.1.0 performance
+## v1.2.0 full-page performance
 
-| Mode · CPU threads | v1.0.0 | v1.1.0 | Speedup | Peak working set (MiB) |
-|---|---:|---:|---:|---:|
-| CTC · 1 | 2832.60 ms | 138.29 ms | 20.48× | 195.9 → 194.3 |
-| DET + CTC · 8 | 2322.88 ms | 1584.45 ms | 1.47× | 534.3 → 398.1 |
-| DET + AR · 8 | 2627.37 ms | 1909.34 ms | 1.38× | 588.9 → 412.6 |
+On 24 real SROIE receipts, full-page CTC on an RTX 4060 Laptop GPU took **328 ms per receipt**, down from 496 ms. All 1,503 predictions matched v1.1.0 in text, order, scores and region coordinates.
 
-Windows x64, Ryzen 7 7735H, default FP32. Full-page CTC ran faster in all 40 paired runs across 20 pages including synthetic inputs. Text, scores and geometry matched for all 283 records. Single-line CTC and full-page AR each used one sample. Timings exclude model loading, which rose from 83 to 122 ms for full-page CTC. Reuse the engine across images. [Benchmark details](docs/PERFORMANCE.md)
+The table shows mean time per page on a separate set of 12 synthetic pages with Chinese and English text.
+
+| Device and decoder | v1.1.0 | v1.2.0 | Time saved |
+|---|---:|---:|---:|
+| NVIDIA RTX 4060 Laptop · CTC | 221.33 ms | 132.51 ms | 40.13% |
+| NVIDIA RTX 4060 Laptop · AR | 355.21 ms | 222.16 ms | 37.46% |
+| AMD Radeon Graphics · CTC | 793.38 ms | 549.12 ms | 30.79% |
+| AMD Radeon Graphics · AR | 1,109.60 ms | 771.05 ms | 30.51% |
+| Ryzen 7 7735H · 8 threads · CTC | 1,608.42 ms | 1,407.64 ms | 12.48% |
+| Ryzen 7 7735H · 8 threads · AR | 1,760.28 ms | 1,553.92 ms | 11.72% |
+
+Windows x64, Release FP32, same laptop and models. Timings cover detection, cropping and recognition after warm-up, excluding model loading, image decoding and display. Each comparison uses the same device and decoder. All 116 results matched the previous version in each test. [Method, memory and accuracy](docs/PERFORMANCE.md#v120)
 
 ## Try it on Windows
 

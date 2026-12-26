@@ -241,3 +241,19 @@ Windows x64 Release，上一轮本地 DLL `eb9a5ef02f6b` 对比 `8ac4c209ec11`�
 Vulkan Release CTest 13/13、两卡五模式通过。批量回归覆盖 CTC 和 AR 的正反顺序、空白行、奇数尾行、极宽行和带填充 BGR，检查可合批时调度数确实减少。两卡强制单行 AR 另测通过。混排 12 页共 116 行，两卡逐模式对照新旧 CTC、AR 的文字、顺序、两项分数和 polygon、quad 完全一致。关闭 Vulkan 另建 CPU Release，abi_rec、ar_tokens_and_batch、ar_full_page 通过 3/3。未验证真实标注文档准确率、峰值显存和远端 CI。
 
 下一步在真实扫描件上核对长短行混排收益，并单独排查 RTX 上的 CTC 小幅回退。 详见 [性能记录](PERFORMANCE.md)。
+
+## 2026-12-26 | Vulkan 检测窗口复用与整图 Attention 分块
+
+Windows x64 Release。以已推送的 `93adec6`（DLL SHA-256 前缀 `8ac4c209ec11`）对比本地候选 `58d426ce7e0d`。500×500 商品图 16 行，RTX 4060 Laptop 的整图 CTC / AR 耗时下降 9.92% / 7.43%，AMD Radeon(TM) Graphics 下降 7.08% / 6.34%。
+
+Release 构建成功，CTest 13/13。两卡分别通过五模式回归。另用 12 张中英混排合成图，每卡每模式 116 行，对比两版 CTC 和 AR 的文字、顺序、检测分数、识别分数、polygon 及 quad，全部相同。混排图仅用于输出回归。未测真实标注文档准确率和显存峰值。
+
+下一步扩大不同尺寸和真实文档的样本，测量新旧版的显存峰值与长行延迟分布。 详见 [性能记录](PERFORMANCE.md)。
+
+<a id="v120"></a>
+
+## v1.2.0 对比 v1.1.0 · Windows x64 整图识别
+
+同机对照 v1.1.0 标签，12 页混排图上 RTX 整页 CTC / AR 耗时下降 40.13% / 37.46%，Radeon 下降 30.79% / 30.51%，CPU 8 线程下降 12.48% / 11.72%。RTX CTC 的 24 张收据平均耗时下降 33.82%。各组新旧输出一致。详见 [实测与方法](PERFORMANCE.md)。
+
+v1.2.0 发布前已分别在干净的 Windows x64 Release 构建目录验证 CPU 和 Vulkan，CTest 各通过 13/13。RTX 4060 Laptop 与 AMD Radeon Graphics 分别通过五种模式的硬件对照测试。两个带模型的 ZIP 解压后均通过文件校验、WinForms 样例、CLI 单行 CTC 和整图 AR 测试。C# SDK 的 CTC 和 AR 批量测试通过。C ABI 保持版本 1。

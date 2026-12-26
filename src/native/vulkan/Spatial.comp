@@ -19,14 +19,33 @@ void main(){
     float z=0;
     if(p[0]==1){
         int k=int(p[8]);
-        if(k==5 && p[9]==1){
-            for(int t=0;t<25;t++)
-                z+=pixel(y+t/5-2,x+t%5-2,ch)*a[p[10]+uint(t)*p[6]+ch];
-        }else for(int t=0;t<k*k;t++)
+        if(p[12]==4){
+            // Overlapping 5x5 windows share eight scalar input columns.
+            // Accumulate in tap order and keep the BN pass separate.
+            y=int(r/(side/4));
+            x=int(r%(side/4))*4;
+            vec4 sums=vec4(0);
+            for(int j=0;j<5;j++){
+                int iy=y+j-2;
+                uint w=p[10]+uint(j*5)*p[6]+ch;
+                vec4 v=vec4(pixel(iy,x-2,ch),pixel(iy,x-1,ch),pixel(iy,x,ch),pixel(iy,x+1,ch));
+                sums+=v*a[w];
+                for(int d=1;d<5;d++){
+                    v=vec4(v.yzw,pixel(iy,x+1+d,ch));
+                    sums+=v*a[w+uint(d)*p[6]];
+                }
+            }
+            if(p[11]!=0)sums+=a[p[11]+ch];
+            for(uint d=0;d<4;d++)a[p[2]+(r*4+d)*p[6]+ch]=sums[d];
+            return;
+        }
+        for(int t=0;t<k*k;t++)
             z+=pixel(y*int(p[9])+t/k-k/2,x*int(p[9])+t%k-k/2,ch)*a[p[10]+uint(t)*p[6]+ch];
         if(p[11]!=0)z+=a[p[11]+ch];
     }else if(p[0]==2){
         z=max(max(pixel(y,x,ch),pixel(y,x+1,ch)),max(pixel(y+1,x,ch),pixel(y+1,x+1,ch)));
+        a[p[2]+r*p[8]+ch]=z;
+        return;
     }else if(p[0]==3){
         float lim=float(p[5]-1);
         z=bilinear(clamp(y*0.25-0.375,0,lim),clamp(x*0.25-0.375,0,lim),ch);

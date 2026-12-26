@@ -90,8 +90,8 @@ void main(){
 #else
         if(p[15]!=0){
             z=(z-mean)*scale+shift;
-            if(op==1)z=max(z,vec4(0));
-            if(op==3)z+=a[dst];
+            if(op==1 || op==9)z=max(z,vec4(0));
+            if(op==3 || op==9)z+=a[dst];
         }else if(op==1)z+=a[dst];
         else if(op==6)z=max(z,vec4(0));
         else if(op==4){
